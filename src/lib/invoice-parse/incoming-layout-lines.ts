@@ -2,7 +2,7 @@ import type { KalemItem, TextLine } from '../parsePdfBuffer'
 
 type Cell = { str: string; x: number }
 const SUMMARY = /(?:Mal\s*\/?\s*Hizmet\s+Toplam|Ara\s+Toplam|Toplam\s+Vergi|Vergiler\s+Dahil|Ödenecek\s+Tutar)/iu
-const HEADER = /(?:Ürün\s+Açıklaması|Hizmet\s*\/\s*Ürün\s+Adı|Mal\s+Hizmet|Malzeme\s*\/\s*Hizmet|Açıklama)/iu
+const HEADER = /(?:Ürün\s+(?:Açıklaması|Adı)|Hizmet\s*\/\s*Ürün\s+Adı|Mal\s+Hizmet|Malzeme\s*\/\s*Hizmet|Açıklama)/iu
 const UNIT = /^(AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)$/iu
 const fold = (value: string) => value.toLocaleUpperCase('tr-TR').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
 
@@ -22,29 +22,47 @@ function item(description: string, quantity: number, unit: string, unitPrice: nu
     iskonto_orani: 0, iskonto_tutari: 0, kdv_orani: 0, kdv_tutari: 0, satir_toplam: lineTotal }
 }
 
-function parseNumberedRow(cells: Cell[]): KalemItem | null {
+function parseNumberedRow(cells: Cell[], quantityX: number | null): KalemItem | null {
   if (!/^\d{1,3}$/.test(cells[0]?.str.trim() ?? '')) return null
-  const quantityCell = cells.findIndex((cell, index) => index > 0 && cell.x >= 140 && number(cell.str) !== null)
+  // Miktar hücresinin kendisi birim taşımalı (1AD) veya hemen ardından ayrı birim
+  // hücresi gelmelidir. Açıklamadaki seri/model/tarih sayıları bu kanıtı taşımaz.
+  const quantityCell = cells.findIndex((cell, index) => {
+    if (index <= 0 || number(cell.str) === null) return false
+    if (quantityX !== null && Math.abs(cell.x - quantityX) <= 45) return true
+    if (/^\s*[\d.,]+\s*(?:AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)\s*$/iu.test(cell.str)) return true
+    return UNIT.test(cells[index + 1]?.str.trim() ?? '')
+  })
   if (quantityCell < 2) return null
-  const description = cells.slice(1, quantityCell).map(cell => cell.str).join(' ').trim()
+  const productCode = /^(?:\d{4,}|\d{2,4}(?:\.\d{1,4})+)$/.test(cells[1]?.str.trim() ?? '') ? cells[1].str.trim() : null
+  const descriptionStart = productCode && /^\d{8,}$/.test(cells[2]?.str.trim() ?? '') ? 3 : productCode ? 2 : 1
+  const description = cells.slice(descriptionStart, quantityCell).map(cell => cell.str).join(' ').trim()
   if (!description || /Kartlı\s+Ödeme\s+Hizmetine\s+Konu\s+Toplam/iu.test(description)) return null
   const quantity = number(cells[quantityCell].str)
   if (quantity === null || quantity <= 0) return null
   const after = cells.slice(quantityCell + 1)
+  const embeddedUnit = cells[quantityCell].str.match(/(?:AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)/iu)?.[0]
   const unitCell = after.find(cell => UNIT.test(cell.str.trim()))
-  const monetary = after.filter(cell => /(?:TL|TRY|₺)/iu.test(cell.str) || /[.,]/.test(cell.str))
+  const monetary = after.filter(cell => !cell.str.includes('%') && (/(?:TL|TRY|₺)/iu.test(cell.str) || /[.,]/.test(cell.str)))
   const unitPrice = number(monetary[0]?.str ?? '') ?? 0
   const explicitTotal = number(monetary.at(-1)?.str ?? '')
-  return item(description, quantity, unitCell?.str.trim() ?? 'Adet', unitPrice, explicitTotal ?? Math.round(quantity * unitPrice * 100) / 100)
+  const result = item(description, quantity, embeddedUnit ?? unitCell?.str.trim() ?? 'Adet', unitPrice, explicitTotal ?? Math.round(quantity * unitPrice * 100) / 100)
+  result.urun_kodu = productCode
+  const vatRate = after.map(cell => cell.str.match(/%\s*([\d.,]+)/)?.[1]).find(Boolean)
+  const trailingRate = [...after].reverse().find(cell => /^\d{1,2}(?:[.,]\d+)?$/.test(cell.str.trim()) && (number(cell.str) ?? 101) <= 100)
+  result.kdv_orani = vatRate ? number(vatRate) ?? 0 : trailingRate ? number(trailingRate.str) ?? 0 : 0
+  result.kdv_tutari = Math.round(result.satir_toplam * result.kdv_orani) / 100
+  return result
 }
 
 /** Satıcıya değil kolon başlığı ve hücre tiplerine bağlı koordinat adapter'ı. */
 export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
-  const items: KalemItem[] = []; let inTable = false; let unnumbered = false; let pendingDescription = ''
+  const items: KalemItem[] = []; let inTable = false; let unnumbered = false; let pendingDescription = ''; let quantityX: number | null = null
   for (const line of lines) {
     const folded = fold(line.text)
     if (!inTable && (HEADER.test(line.text) || /URUN ACIKLAMASI|HIZMET \/ URUN ADI|MAL HIZMET|ACIKLAMA/.test(folded)) && /MIKTAR|ADET|BIRIM FIYAT|FIYAT/.test(folded)) {
-      inTable = true; unnumbered = /URUN ACIKLAMASI/.test(folded) && !/(?:SIRA|\bNO\b)/.test(folded); continue
+      inTable = true; unnumbered = /URUN ACIKLAMASI/.test(folded) && !/(?:SIRA|\bNO\b)/.test(folded)
+      quantityX = line.items.find(cell => /MIKTAR|ADET/.test(fold(cell.str)))?.x ?? null
+      continue
     }
     if (!inTable) continue
     if (SUMMARY.test(line.text)) break
@@ -58,7 +76,7 @@ export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
       } else if (cells.length === 1 && cells[0].x < 150) pendingDescription = `${pendingDescription} ${cells[0].str}`.trim()
       continue
     }
-    const parsed = parseNumberedRow(cells); if (parsed) items.push(parsed)
+    const parsed = parseNumberedRow(cells, quantityX); if (parsed) items.push(parsed)
   }
   return items
 }

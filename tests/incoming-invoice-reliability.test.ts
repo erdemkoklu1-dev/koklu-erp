@@ -3,6 +3,7 @@ import { describe, test } from 'node:test'
 
 import { parseIncomingLayoutLines } from '@/lib/invoice-parse/incoming-layout-lines'
 import { matchExistingSupplier } from '@/lib/gelen-fatura-supplier-matching'
+import { classifyIncomingParseQuality } from '@/lib/gelen-fatura-parser-v2/parserQuality'
 import type { TextLine } from '@/lib/parsePdfBuffer'
 
 const line = (items: Array<[number, string]>): TextLine => ({
@@ -33,6 +34,30 @@ describe('gelen fatura koordinat adapterı', () => {
     assert.equal(items.length, 1)
     assert.equal(items[0].urun_adi, 'YOĞURT 500 G')
     assert.equal(items[0].miktar, 1)
+  })
+
+  test('seri no ve açıklama tarihini miktar sanmadan TSE sütunlarını ayırır', () => {
+    const items = parseIncomingLayoutLines([
+      line([[27, 'Sıra No'], [66, 'Ürün Kodu'], [215, 'Malzeme/Hizmet Açıklaması'], [419, 'Miktar'], [452, 'Birim Fiyat'], [499, 'KDV %'], [532, 'Mal Hizmet Tutarı']]),
+      line([[27, '1'], [60, '00.02'], [107, 'KANUNİ FAİZ - TARİH : 22.5.2026 - SERİ NO :'], [273, 'TS02026000120563'], [432, '1AD'], [467, '270,36TL'], [510, '% 20'], [547, '270,36TL']]),
+      line([[442, 'Mal Hizmet Toplam Tutarı'], [546, '270,36TL']]),
+    ])
+    assert.equal(items.length, 1)
+    assert.deepEqual(items[0], {
+      urun_adi: 'KANUNİ FAİZ - TARİH : 22.5.2026 - SERİ NO : TS02026000120563',
+      urun_kodu: '00.02', miktar: 1, birim: 'AD', birim_fiyat: 270.36,
+      iskonto_orani: 0, iskonto_tutari: 0, kdv_orani: 20, kdv_tutari: 54.07, satir_toplam: 270.36,
+    })
+  })
+
+  test('aritmetik olarak imkânsız satır kritik parse hatasıdır', () => {
+    const quality = classifyIncomingParseQuality({
+      supplierName: 'Sentetik Tedarikçi', taxNumber: '1111111115', invoiceNo: 'ABC2026000000001',
+      invoiceDate: '2026-07-07', payableTotal: 324.43, lineCount: 1,
+      lineWarnings: ['satır toplamı kontrol edilmeli'], templateLineHeaderDetected: true,
+    })
+    assert.equal(quality.quality, 'critical_error')
+    assert.ok(quality.warnings.includes('line_arithmetic_mismatch'))
   })
 })
 

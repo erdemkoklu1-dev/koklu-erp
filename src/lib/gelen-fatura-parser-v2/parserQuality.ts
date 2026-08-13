@@ -35,6 +35,10 @@ export function classifyIncomingParseQuality(input: IncomingQualityInput): Incom
 
   for (const warning of input.lineWarnings ?? []) warnings.push(warning)
 
+  if (warnings.some(warning => warning === 'satır toplamı kontrol edilmeli' || warning === 'satÄ±r toplamÄ± kontrol edilmeli')) {
+    critical.push('line_arithmetic_mismatch')
+  }
+
   if (critical.length > 0) {
     return { quality: 'critical_error', warnings: [...new Set([...critical, ...warnings])] }
   }

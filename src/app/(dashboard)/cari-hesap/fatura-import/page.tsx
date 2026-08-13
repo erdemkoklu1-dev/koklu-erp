@@ -1403,6 +1403,7 @@ function suggestIncomingExpenseCategory(supplierName: string | null | undefined)
 
 type GelenPdfItem = {
   urun_adi: string
+  urun_kodu?: string | null
   miktar: number
   birim: string
   birim_fiyat: number
@@ -2649,7 +2650,10 @@ function GelenPdfFaturaImport() {
                                 {(row.kalemler ?? []).map((k, ki) => (
                                   <tr key={ki} className="hover:bg-gray-50">
                                     <td className="px-3 py-1.5 text-gray-400 dark:text-gray-500">{ki + 1}</td>
-                                    <td className="px-3 py-1.5 max-w-[200px] truncate text-gray-800 dark:text-gray-200" title={k.urun_adi}>{k.urun_adi}</td>
+                                    <td className="px-3 py-1.5 max-w-[260px] text-gray-800 dark:text-gray-200" title={k.urun_adi}>
+                                      {k.urun_kodu && <span className="mr-2 font-mono text-gray-500">{k.urun_kodu}</span>}
+                                      {k.urun_adi}
+                                    </td>
                                     <td className="px-3 py-1.5 text-right text-gray-700 dark:text-gray-300">{k.miktar}</td>
                                     <td className="px-3 py-1.5 text-gray-500 dark:text-gray-400">{k.birim}</td>
                                     <td className="px-3 py-1.5 text-right text-gray-700 dark:text-gray-300">{fmtAmt(k.birim_fiyat)}</td>

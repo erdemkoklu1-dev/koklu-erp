@@ -1035,6 +1035,7 @@ function detectGiderKategorisi(saticiAdi: string | null, kalemler: KalemItem[]):
 
 export interface KalemItem {
   urun_adi: string
+  urun_kodu?: string | null
   raw_description?: string
   normalized_description?: string
   parse_confidence?: number
@@ -1744,6 +1745,8 @@ export async function parsePdfBuffer(
       'KDV\\s+Tutar[ıi][:\\s]+([\\d.,]+)',
       'Toplam\\s+KDV[:\\s]+([\\d.,]+)',
     ))
+    result.mal_hizmet_toplami ??= parseAmount(findField(text, 'Mal\\s+Hizmet\\s+Toplam\\s+Tutar[ıi]?[\\s:]+([\\d.,]+)'))
+    result.kdv_tutari ??= parseAmount(findField(text, 'Hesaplanan\\s+KDV(?:\\(%[\\d.,]+\\))?[\\s:]+([\\d.,]+)'))
     result.vergiler_dahil_toplam = parseAmount(findField(
       text,
       'Vergiler\\s+Dahil\\s+Toplam\\s+Tutar[ıi]?[\\s:]+([\\d.,]+)',
@@ -1793,6 +1796,11 @@ export async function parsePdfBuffer(
       const incomingSupplierName = gelenV2.header.supplierName ?? result.satici_adi
       result.satici_adi = isOwnCompanySupplierName(incomingSupplierName) ? null : incomingSupplierName
       result.satici_vkn = gelenV2.header.taxNumber ?? result.satici_vkn
+      // Gelen faturada kendi şirket kimliği kaynakta mevcutsa alıcı yönünde korunur.
+      if (text.includes(KOKLU_VKN)) {
+        result.musteri_vkn = KOKLU_VKN
+        result.musteri_adi = 'KÖKLÜ YANGIN SÖNDÜRME CİHAZLARI SANAYİ VE TİCARET LİMİTED ŞİRKETİ'
+      }
       result.fatura_no = gelenV2.header.invoiceNo ?? result.fatura_no
       result.fatura_tarihi = gelenV2.header.invoiceDate ?? result.fatura_tarihi
       result.vade_tarihi = gelenV2.header.dueDate ?? result.vade_tarihi
