@@ -2129,7 +2129,22 @@ function GelenPdfFaturaImport() {
 
   function applyGlobalSube(subeId: string | null) {
     setGlobalSubeId(subeId)
-    setPreviewRows(prev => prev.map(r => ({ ...r, sube_id: subeId })))
+    setPreviewRows(prev => prev.map(r => {
+      const next = { ...r, sube_id: subeId }
+      if (subeId && r.duplicateStatus !== 'duplicate' && r.parseStatus !== 'critical_error') {
+        next.importStatus = 'importable'
+        next.rowStatus = r.supplierMatchStatus === 'new' ? 'yeni_tedarikci' : 'eklenecek'
+        next.hata = null
+      } else if (!subeId && r.duplicateStatus !== 'duplicate') {
+        next.importStatus = 'blocked'
+        next.rowStatus = 'hata'
+        next.hata = 'Şube seçiniz.'
+      }
+      return next
+    }))
+    setSelectedPreviewRows(subeId
+      ? new Set(previewRows.map((r, index) => r.duplicateStatus !== 'duplicate' && r.parseStatus !== 'critical_error' ? index : -1).filter(index => index >= 0))
+      : new Set())
   }
 
   function toggleRowSelection(idx: number) {
@@ -2570,7 +2585,22 @@ function GelenPdfFaturaImport() {
                         {!isDup && !isHata ? (
                           <select
                             value={row.sube_id ?? ''}
-                            onChange={e => setPreviewRows(prev => prev.map((r, i) => i === idx ? { ...r, sube_id: e.target.value || null } : r))}
+                            onChange={e => {
+                              const subeId = e.target.value || null
+                              setPreviewRows(prev => prev.map((r, i) => {
+                                if (i !== idx) return r
+                                if (!subeId) return { ...r, sube_id: null, importStatus: 'blocked', rowStatus: 'hata', hata: 'Şube seçiniz.' }
+                                if (r.duplicateStatus === 'duplicate' || r.parseStatus === 'critical_error') return { ...r, sube_id: subeId }
+                                return {
+                                  ...r,
+                                  sube_id: subeId,
+                                  importStatus: 'importable',
+                                  rowStatus: r.supplierMatchStatus === 'new' ? 'yeni_tedarikci' : 'eklenecek',
+                                  hata: null,
+                                }
+                              }))
+                              setSelectedPreviewRows(prev => new Set(prev).add(idx))
+                            }}
                             className="w-full min-w-0 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-[#C8102E] bg-white dark:bg-gray-800"
                           >
                             <option value="">—</option>

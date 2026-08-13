@@ -37,6 +37,12 @@ type ParsedData = {
   devices: DeviceRow[]
 }
 
+type DeterministicInvoiceItem = { urun_adi?: string | null; kapasite?: string | null; miktar?: number | null }
+type DeterministicInvoice = {
+  musteri_adi?: string | null; musteri_vkn?: string | null; musteri_adresi?: string | null
+  musteri_il?: string | null; fatura_tarihi?: string | null; kalemler?: DeterministicInvoiceItem[]
+}
+
 type Step = 'upload' | 'processing' | 'review' | 'saving' | 'done'
 type CustomerSaveDecision =
   | { type: 'new' }
@@ -174,6 +180,42 @@ export default function InvoiceImportPage() {
     setError('')
 
     try {
+      if (file.type === 'application/pdf') {
+        const deterministicFd = new FormData()
+        deterministicFd.append('file', file)
+        const deterministicRes = await fetch('/api/pdf-fatura-parse', { method: 'POST', body: deterministicFd })
+        if (deterministicRes.ok) {
+          const payload = await deterministicRes.json()
+          const invoice = payload.invoices?.[0] as DeterministicInvoice | undefined
+          if (invoice?.musteri_adi) {
+            const parsedAddress = invoice.musteri_adresi ?? ''
+            const parsedCity = invoice.musteri_il ?? inferCityFromAddress(parsedAddress) ?? ''
+            const suggestion = suggestBranchByCity(parsedCity, subeler)
+            const mappedDevices: DeviceRow[] = (invoice.kalemler ?? []).map((item) => {
+              const invoiceDate = invoice.fatura_tarihi ?? ''
+              const expiryDate = addYears(invoiceDate, 2)
+              const [control1Date, control2Date, control3Date] = calcControlDates(invoiceDate, expiryDate)
+              return {
+                device_name: item.urun_adi ?? '', brand: '', capacity: item.kapasite ?? '',
+                quantity: Number(item.miktar) || 1, serial_number: '', invoice_date: invoiceDate,
+                expiry_date: expiryDate, last_fill_date: invoiceDate,
+                control1_date: control1Date, control2_date: control2Date, control3_date: control3Date,
+              }
+            })
+            const deterministicParsed = { customer: {}, devices: mappedDevices } as ParsedData
+            setParsed(deterministicParsed)
+            setCustomer({
+              full_name: invoice.musteri_adi, type: 'company', tax_number: invoice.musteri_vkn ?? '',
+              phone: '', email: '', address: parsedAddress, il: parsedCity,
+              sube_id: suggestion.suggestedBranchId ?? '',
+            })
+            if (suggestion.reason) setBranchInfo(suggestion.reason)
+            setDevices(mappedDevices.length ? mappedDevices : [emptyDevice()])
+            setStep('review')
+            return
+          }
+        }
+      }
       const uploadFile = file.type === 'application/pdf' ? await pdfToImageFile(file) : file
       const fd = new FormData()
       fd.append('file', uploadFile)
