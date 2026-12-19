@@ -85,13 +85,29 @@ export function parseIncomingInvoiceV2(text: string, lines: IncomingLineInput[])
     /Vade\s+Tarihi\s*[:\s]/iu,
   ])
 
+  // `Mal / Hizmet Toplam Tutarı` — bölü işaretli yazım da kabul edilir.
+  // Eskiden yalnız `Mal Hizmet Toplamı` eşleşiyor, slash'lı şablonlarda
+  // (YILDIZ SDE) ara toplam null kalıyordu.
   const subtotal = parseIncomingMoney(findField(text, [
-    /Mal\s+Hizmet\s+Toplam[ıiÄ±]?\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺|â‚º)?/iu,
+    /Mal\s*\/?\s*Hizmet\s+Toplam[ıiÄ±]?(?:\s+Tutar[ıiÄ±]?)?\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺|â‚º)?/iu,
     /Ara\s+Toplam\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺|â‚º)?/iu,
   ]))
+  // `Hesaplanan KDV GERCEK(%20) 54,07 TL` — etiket ile tutar arasına oran/tür
+  // açıklaması girebilir. Eskiden bu şablonda KDV toplamı null kalıyor,
+  // faturada açıkça yazan ₺54,07 kayboluyordu.
+  // Etiket ile tutar arasına oran/tür açıklaması girebilir:
+  //   `Hesaplanan KDV GERCEK(%20)   54,07 TL`
+  // Parantez içindeki ORAN tutar sanılmamalıdır — bu yüzden önce para birimi
+  // ekli kalıp denenir, sonra parantezli oranı açıkça tüketen kalıp gelir.
   const vatTotal = parseIncomingMoney(findField(text, [
-    /Hesaplanan\s+KDV\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺|â‚º)?/iu,
-    /Toplam\s+KDV\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺|â‚º)?/iu,
+    /Hesaplanan\s+KDV[^\n]{0,40}?([\d][\d.,]*)\s*(?:TL|TRY|TRL|₺|â‚º)/iu,
+    /Hesaplanan\s+KDV[A-ZÇĞİÖŞÜa-zçğıöşü\s]*(?:\(\s*%?\s*[\d.,]+\s*%?\s*\))?[^\d\n]{0,20}?([\d][\d.,]*)/iu,
+    /Toplam\s+KDV[A-ZÇĞİÖŞÜa-zçğıöşü\s]*(?:\(\s*%?\s*[\d.,]+\s*%?\s*\))?[^\d\n]{0,20}?([\d][\d.,]*)/iu,
+    // `KDV Tutarı` ETİKETİ bilinçli olarak YOK: bu metin aynı zamanda bir
+    // sütun BAŞLIĞI (`… KDV Oranı | KDV Tutar | Diğer Vergiler …`) ve satır
+    // etiketi olarak geçiyor; başlıktan sonra gelen ilk sayıyı KDV toplamı
+    // sanmak TSE SOJUZTEST faturasında toplam KDV'yi ₺1.408 yerine ₺1 yapıyordu.
+    // Satır bazlı KDV sütunu varsa toplam `reconcileVatTotal` ile türetilir.
   ]))
   const payableTotal = parseIncomingMoney(findField(text, [
     /(?:^|\n)\s*TOPLAM\s+TUTAR\s*[:\s]+([\d.,\s]+)\s*(?:TL|TRY|TRL|₺)?/iu,

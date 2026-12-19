@@ -4,6 +4,7 @@ import process from 'node:process'
 import AdmZip from 'adm-zip'
 
 import { parsePdfBuffer } from '../src/lib/parsePdfBuffer.ts'
+import { auditParsedInvoice } from '../src/lib/invoice-parse/corpus-audit.ts'
 
 const EXPECTED: Record<string, { date: string; items: number; total: number; district: string }> = {
   KOK2026000000113: { date: '2026-07-01', items: 1, total: 600, district: 'Merkez' },
@@ -72,6 +73,13 @@ for (const entry of entries) {
   ]
   for (const [field, expectedValue, actualValue, ok] of checks) {
     if (!ok) failures.push(`${invoiceNo}.${field} beklenen=${summarize(expectedValue)} gerçek=${summarize(actualValue)}`)
+  }
+  // ── Alan bazlı semantik denetim ────────────────────────────────────────
+  // Eskiden bu script yalnız kalem SAYISINI ve toplamı ölçüyordu; kalem
+  // alanlarının anlamı (miktar, birim fiyat, KDV oranı, satır neti, taraf
+  // yönü) hiç doğrulanmıyordu. Aynı oracle gelen corpus'ta da kullanılıyor.
+  for (const problem of auditParsedInvoice(parsed, { direction: 'giden', expectedInvoiceNo: invoiceNo, label: invoiceNo })) {
+    failures.push(`${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`)
   }
   rows.push({
     fatura: invoiceNo,

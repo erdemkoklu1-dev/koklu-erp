@@ -1,0 +1,199 @@
+/**
+ * Gelen fatura private corpus'u — **alan bazlı semantik oracle**.
+ *
+ * ── NEDEN BU SCRIPT VAR ─────────────────────────────────────────────────────
+ * Önceki görev raporu "15/15 fatura, 89/89 kalem, ₺126.556,85" diyerek PASS
+ * bildirmişti. Faz 0 envanteri bu iddianın **doğrulanamaz** olduğunu gösterdi:
+ * gelen corpus ZIP'ini okuyan tek bir test bile yoktu (grep kanıtı
+ * `docs/STABILITE_ENVANTERI.md` §3). Kalem ADEDİ ve genel toplam doğru olsa bile
+ * kalem ALANLARI yanlış olabilir — TSE faturasında seri numarasının miktara
+ * dönüşmesi tam olarak böyle kaçmıştı.
+ *
+ * Denetim mantığı `src/lib/invoice-parse/corpus-audit.ts` içinde saf olarak
+ * durur; bu script yalnız arşivi açar ve raporlar.
+ *
+ * ── HASSAS VERİ ─────────────────────────────────────────────────────────────
+ * Tedarikçi unvanı ve VKN **loglanmaz**; maskelenir. Hata çıktısında yalnız
+ * fatura numarası, satır indeksi ve alan adı görünür.
+ *
+ * Kullanım:
+ *   npm run corpus:gelen
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
+import AdmZip from 'adm-zip'
+
+import { parsePdfBuffer } from '../src/lib/parsePdfBuffer.ts'
+import { maskName, maskTaxNo } from '../src/lib/invoice-import/debug-log.ts'
+import {
+  KOKLU_VKN,
+  auditAgainstOracle,
+  auditParsedInvoice,
+  round2,
+  type InvoiceOracle,
+  type Mismatch,
+} from '../src/lib/invoice-parse/corpus-audit.ts'
+
+const ARCHIVE = path.resolve(process.argv[2] ?? 'tests/private-fixtures/gelen-faturalar-2026-07-ilk15gun.zip')
+
+/** Corpus'un bilinen büyüklüğü. Sapma, arşivin değiştiğini gösterir. */
+export const EXPECTED_INVOICES = 15
+export const EXPECTED_ITEMS = 89
+export const EXPECTED_GRAND_TOTAL = 126556.85
+
+/**
+ * `GOREV_onceki_TSE.md` içindeki kesin oracle. Sabit tutar/numara "yaması"
+ * DEĞİLDİR: parser bu değerleri kendi başına üretmek zorundadır, buradaki
+ * tablo yalnız **doğrulama** içindir.
+ */
+export const TSE_ORACLE: Record<string, InvoiceOracle> = {
+  TS02026000155774: {
+    fatura_no: 'TS02026000155774',
+    fatura_tarihi: '2026-07-07',
+    satici_vkn: '8760051534',
+    alici_vkn: KOKLU_VKN,
+    mal_hizmet_toplami: 270.36,
+    kdv_tutari: 54.07,
+    odenecek_tutar: 324.43,
+    kalemler: [{
+      urun_kodu: '00.02',
+      urun_adi: 'KANUNİ FAİZ - KANUNİ FAİZ - TARİH : 22.5.2026 - SERİ NO : TS02026000120563',
+      miktar: 1,
+      birim: 'AD',
+      birim_fiyat: 270.36,
+      iskonto_tutari: 0,
+      kdv_orani: 20,
+      kdv_tutari: 54.07,
+      satir_toplam: 270.36,
+    }],
+  },
+  TS02026000155769: {
+    fatura_no: 'TS02026000155769',
+    fatura_tarihi: '2026-07-07',
+    satici_vkn: '8760051534',
+    alici_vkn: KOKLU_VKN,
+    mal_hizmet_toplami: 336.14,
+    kdv_tutari: 67.23,
+    odenecek_tutar: 403.37,
+    kalemler: [{
+      urun_kodu: '00.02',
+      urun_adi: 'KANUNİ FAİZ - KANUNİ FAİZ - TARİH : 20.5.2026 - SERİ NO : TS02026000117702',
+      miktar: 1,
+      birim: 'AD',
+      birim_fiyat: 336.14,
+      iskonto_tutari: 0,
+      kdv_orani: 20,
+      kdv_tutari: 67.23,
+      satir_toplam: 336.14,
+    }],
+  },
+}
+
+/** Dosya adı `<faturaNo>_<vkn>_<unvan>.pdf` — bağımsız doğrulama kanıtı. */
+export function identityFromFilename(name: string): { invoiceNo: string | null; taxNo: string | null } {
+  const base = path.basename(name).replace(/\.pdf$/i, '')
+  const parts = base.split('_')
+  return {
+    invoiceNo: /^[A-Z0-9]{3}\d{10,16}$/i.test(parts[0] ?? '') ? parts[0] : null,
+    taxNo: /^\d{10,11}$/.test(parts[1] ?? '') ? parts[1] : null,
+  }
+}
+
+export interface CorpusReport {
+  invoices: number
+  items: number
+  grandTotal: number
+  mismatches: Mismatch[]
+  oracleChecked: string[]
+  rows: Array<Record<string, string | number>>
+}
+
+export async function auditIncomingCorpus(archivePath: string): Promise<CorpusReport> {
+  const entries = new AdmZip(archivePath)
+    .getEntries()
+    .filter(entry => !entry.isDirectory && /\.pdf$/i.test(entry.entryName))
+    .sort((a, b) => a.entryName.localeCompare(b.entryName))
+
+  const mismatches: Mismatch[] = []
+  const oracleChecked: string[] = []
+  const rows: CorpusReport['rows'] = []
+  let items = 0
+  let grandTotal = 0
+
+  for (const entry of entries) {
+    const parsed = await parsePdfBuffer(entry.getData(), entry.entryName, 'gelen')
+    items += parsed.kalemler.length
+    grandTotal += Number(parsed.odenecek_tutar) || 0
+
+    const identity = identityFromFilename(entry.entryName)
+    mismatches.push(...auditParsedInvoice(parsed, {
+      direction: 'gelen',
+      expectedInvoiceNo: identity.invoiceNo,
+      expectedCounterpartyTaxNo: identity.taxNo,
+      label: identity.invoiceNo ?? path.basename(entry.entryName),
+    }))
+
+    const oracle = TSE_ORACLE[String(parsed.fatura_no ?? '').trim()]
+    if (oracle) {
+      oracleChecked.push(oracle.fatura_no)
+      mismatches.push(...auditAgainstOracle(parsed, oracle))
+    }
+
+    rows.push({
+      fatura: String(parsed.fatura_no ?? '').trim() || '<boş>',
+      tarih: parsed.fatura_tarihi ?? '—',
+      satıcı: maskName(parsed.satici_adi) ?? '<boş>',
+      vkn: maskTaxNo(parsed.satici_vkn) ?? '<boş>',
+      kalem: parsed.kalemler.length,
+      matrah: Number(parsed.mal_hizmet_toplami ?? 0).toFixed(2),
+      kdv: parsed.kdv_tutari == null ? '—' : Number(parsed.kdv_tutari).toFixed(2),
+      ödenecek: Number(parsed.odenecek_tutar ?? 0).toFixed(2),
+      durum: parsed.parse_durumu ?? '—',
+    })
+  }
+
+  return { invoices: entries.length, items, grandTotal: round2(grandTotal), mismatches, oracleChecked, rows }
+}
+
+/** Corpus büyüklüğü sapmaları — arşivin değiştiğini gösterir. */
+export function corpusSizeProblems(report: CorpusReport): string[] {
+  const problems: string[] = []
+  if (report.invoices !== EXPECTED_INVOICES) problems.push(`fatura ${report.invoices}/${EXPECTED_INVOICES}`)
+  if (report.items !== EXPECTED_ITEMS) problems.push(`kalem ${report.items}/${EXPECTED_ITEMS}`)
+  if (Math.abs(report.grandTotal - EXPECTED_GRAND_TOTAL) > 0.05) {
+    problems.push(`genel toplam ${report.grandTotal}/${EXPECTED_GRAND_TOTAL}`)
+  }
+  if (report.oracleChecked.length !== Object.keys(TSE_ORACLE).length) {
+    problems.push(`oracle kontrolü ${report.oracleChecked.length}/${Object.keys(TSE_ORACLE).length}`)
+  }
+  return problems
+}
+
+const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').endsWith('verify-private-incoming-corpus.ts')
+
+if (invokedDirectly) {
+  if (!fs.existsSync(ARCHIVE)) {
+    console.error(`Private arşiv bulunamadı: ${ARCHIVE}`)
+    process.exit(2)
+  }
+  const report = await auditIncomingCorpus(ARCHIVE)
+  console.table(report.rows)
+
+  const sizeProblems = corpusSizeProblems(report)
+  console.log(
+    `INCOMING_CORPUS fatura=${report.invoices}/${EXPECTED_INVOICES} ` +
+    `kalem=${report.items}/${EXPECTED_ITEMS} ` +
+    `toplam=${report.grandTotal.toFixed(2)} ` +
+    `oracle=${report.oracleChecked.length}/${Object.keys(TSE_ORACLE).length} ` +
+    `alan_hatasi=${report.mismatches.length}`,
+  )
+
+  for (const problem of report.mismatches) {
+    console.error(`MISMATCH ${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`)
+  }
+  for (const problem of sizeProblems) console.error(`MISMATCH corpus.${problem}`)
+
+  process.exit(report.mismatches.length === 0 && sizeProblems.length === 0 ? 0 : 1)
+}

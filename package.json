@@ -18,7 +18,10 @@
     "test:invoice": "node --experimental-strip-types --test tests/invoice-line-ownership.test.ts",
     "db:types:generate": "node scripts/generate-db-types.mjs",
     "db:types:check": "node scripts/generate-db-types.mjs --check",
-    "db:types:drift": "node scripts/generate-db-types.mjs --drift-only"
+    "db:types:drift": "node scripts/generate-db-types.mjs --drift-only",
+    "corpus:gelen": "node --experimental-strip-types --import ./tests/helpers/register-alias.mjs scripts/verify-private-incoming-corpus.ts",
+    "corpus:giden": "node --experimental-strip-types --import ./tests/helpers/register-alias.mjs scripts/verify-private-july-archive.ts",
+    "test:corpus": "node --experimental-strip-types --import ./tests/helpers/register-alias.mjs --test tests/corpus-audit.test.ts tests/private-corpus.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.80.0",

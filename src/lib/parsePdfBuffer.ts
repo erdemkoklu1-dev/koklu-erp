@@ -1,4 +1,23 @@
 import { parseIncomingInvoiceV2 } from './gelen-fatura-parser-v2/genericIncomingInvoiceParser'
+import { classifyIncomingParseQuality, mapIncomingQualityToLegacy } from './gelen-fatura-parser-v2/parserQuality'
+import { applyTaxBasis, detectTaxBasis, deriveSubtotal, reconcileVatTotal } from './invoice-parse/line-tax-basis'
+
+/**
+ * Başlık alanlarına ait kalite kodları. Yeniden sınıflandırmada bunlar
+ * `lineWarnings` olarak TAŞINMAZ; merged değerlerden yeniden türetilirler.
+ * Taşınsaydı v2'nin bulamadığı ama legacy'nin bulduğu alan sonsuza dek
+ * "eksik" damgalı kalırdı.
+ */
+const HEADER_QUALITY_CODES = new Set([
+  'supplier_missing',
+  'invoice_no_missing',
+  'invoice_date_missing',
+  'payable_total_missing',
+  'payable_total_invalid',
+  'tax_number_missing',
+  'line_items_missing',
+  'line_items_missing_template_header_found',
+])
 import { isOwnCompanySupplierName } from './gelen-fatura-parser-v2/supplierClassifier'
 import {
   hasNumberlessWeightPrefix,
@@ -785,7 +804,10 @@ function finalizeParsedItems(items: KalemItem[]): KalemItem[] {
     if (hasNumberlessWeightPrefix(normalized)) warnings.push('kapasite değeri manuel kontrol edilmeli')
     if (sourceCapacityWasLost(raw, normalized)) warnings.push('kaynak kapasitesi korunamadı')
 
-    const expectedNet = Math.round(item.miktar * item.birim_fiyat * 100) / 100
+    // İskonto hesaba KATILIR: `Brüt Tutar | İskonto | İsk. Sonrası Brüt` taşıyan
+    // şablonlarda satır toplamı iskonto sonrasıdır; iskontoyu yok saymak doğru
+    // parse edilmiş satırı "toplam tutarsız" gösteriyordu.
+    const expectedNet = Math.round((item.miktar * item.birim_fiyat - (item.iskonto_tutari || 0)) * 100) / 100
     const expectedGross = Math.round(expectedNet * (1 + (item.kdv_orani || 0) / 100) * 100) / 100
     const total = item.satir_toplam || 0
     const totalMatchesNet = Math.abs(total - expectedNet) <= 0.05
@@ -1808,17 +1830,51 @@ export async function parsePdfBuffer(
       result.kdv_tutari = gelenV2.header.vatTotal ?? result.kdv_tutari
       result.vergiler_dahil_toplam = result.vergiler_dahil_toplam ?? gelenV2.header.payableTotal
       result.odenecek_tutar = result.odenecek_tutar ?? gelenV2.header.payableTotal
-      result.parse_durumu = gelenV2.legacyQuality
+      // Toplam KDV satırı yoksa satır KDV sütunundan türet — yalnız belgenin
+      // kendi özetiyle uzlaşıyorsa.
+      result.kdv_tutari = result.kdv_tutari ?? reconcileVatTotal(
+        result.kalemler,
+        result.mal_hizmet_toplami,
+        result.vergiler_dahil_toplam,
+      )
+
+      // ── Satır KDV'si: matrah temeli faturanın kendi özetinden belirlenir ──
+      // Perakende e-arşivde satır tutarı KDV DAHİLDİR; kurumsal şablonda hariç.
+      // Bkz. lib/invoice-parse/line-tax-basis.ts.
+      const taxBasis = detectTaxBasis(result.kalemler, {
+        vatTotal: result.kdv_tutari,
+        payableTotal: result.odenecek_tutar,
+      })
+      result.kalemler = applyTaxBasis(result.kalemler, taxBasis)
+      result.kdv_matrahi = result.kdv_matrahi ?? deriveSubtotal(result.kalemler, taxBasis)
+
+      // ── Kalite sınıflandırması MERGED sonuç üzerinden ────────────────────
+      // Eskiden yalnız `gelenV2.header` alanlarına bakılıyordu. Fatura
+      // numarasını v2 bulamayıp legacy regex bulduğunda (A101 e-arşiv) satır
+      // `invoice_no_missing` ile `parse_hatasi` damgası yiyor, oysa numara
+      // DOLUYDU. Artık nihai değerler sınıflandırılır.
+      const merged = classifyIncomingParseQuality({
+        supplierName: result.satici_adi,
+        taxNumber: result.satici_vkn,
+        invoiceNo: result.fatura_no,
+        invoiceDate: result.fatura_tarihi,
+        payableTotal: result.odenecek_tutar,
+        lineCount: result.kalemler.length,
+        lineWarnings: gelenV2.warnings.filter(warning => !HEADER_QUALITY_CODES.has(warning)),
+        templateLineHeaderDetected: gelenV2.templateLineHeaderDetected,
+      })
+      result.parse_durumu = mapIncomingQualityToLegacy(merged.quality)
       result.parse_uyarilari = [
-        ...gelenV2.warnings,
+        ...merged.warnings,
         `supplier_template:${gelenV2.header.template}`,
         ...(gelenV2.templateLineHeaderDetected ? ['template_line_header_detected'] : []),
+        ...(taxBasis !== 'belirsiz' ? [`line_tax_basis:${taxBasis}`] : []),
       ]
-      if (gelenV2.quality === 'critical_error') {
+      if (merged.quality === 'critical_error') {
         result.hata = `Parse hatası: ${result.parse_uyarilari.join(', ')}`
-      } else if (gelenV2.quality === 'manual_review') {
+      } else if (merged.quality === 'manual_review') {
         result.hata = `Manuel kontrol gerekli: ${result.parse_uyarilari.join(', ')}`
-      } else if (gelenV2.quality === 'clean') {
+      } else {
         result.hata = null
       }
     }

@@ -6,15 +6,48 @@ const HEADER = /(?:Ürün\s+(?:Açıklaması|Adı)|Hizmet\s*\/\s*Ürün\s+Adı|M
 const UNIT = /^(AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)$/iu
 const fold = (value: string) => value.toLocaleUpperCase('tr-TR').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
 
+/**
+ * Türkçe para biçimini sayıya çevirir.
+ *
+ * ── BİNLİK AYIRICI ──────────────────────────────────────────────────────────
+ * `2.740TL` Türkçe yazımda **2.740**'tır, 2,74 değil. Eski sürüm tek noktayı
+ * her zaman ondalık ayırıcı sayıyordu; araç muayene faturasında satır tutarı
+ * ₺2.740 yerine ₺2,74 okunuyor, satır toplamı ₺3.399,55 yerine ₺662,29 çıkıyordu.
+ *
+ * Kural **yalnız para hücrelerinde** geçerlidir: noktadan sonraki her blok tam
+ * üç haneliyse nokta binlik ayırıcıdır — `2.740TL`, `1.138.500`. Aksi hâlde
+ * ondalık ayırıcıdır: `59.50`, `270.36`.
+ *
+ * MİKTAR hücresinde aynı kural UYGULANAMAZ: A101 e-arşivinde adet sütunu
+ * `1.000` / `0.500` biçiminde üç ondalıkla yazılır; orada nokta ondalık
+ * ayırıcıdır. Bu yüzden iki ayrı fonksiyon var — tek bir "akıllı" tahmin
+ * ikisinden birini mutlaka bozuyor.
+ */
 function number(value: string): number | null {
   let raw = value.replace(/\s|TL|TRY|₺/giu, '').replace(/[^\d.,-]/g, '')
   if (!raw) return null
   const comma = raw.lastIndexOf(','); const dot = raw.lastIndexOf('.')
-  if (comma >= 0 && dot >= 0) raw = comma > dot ? raw.replace(/\./g, '').replace(',', '.') : raw.replace(/,/g, '')
-  else if (comma >= 0) raw = raw.replace(/\./g, '').replace(',', '.')
-  else if ((raw.match(/\./g) ?? []).length > 1) { const p = raw.split('.'); raw = `${p.slice(0, -1).join('')}.${p.at(-1)}` }
+  if (comma >= 0 && dot >= 0) {
+    raw = comma > dot ? raw.replace(/\./g, '').replace(',', '.') : raw.replace(/,/g, '')
+  } else if (comma >= 0) {
+    raw = raw.replace(/\./g, '').replace(',', '.')
+  } else if ((raw.match(/\./g) ?? []).length > 1) {
+    const parts = raw.split('.')
+    raw = `${parts.slice(0, -1).join('')}.${parts.at(-1)}`
+  }
   const parsed = Number(raw)
   return Number.isFinite(parsed) ? parsed : null
+}
+
+/** Para hücresi: tek nokta + tam üç hane ⇒ binlik ayırıcı (`2.740` = 2740). */
+function money(value: string): number | null {
+  const raw = value.replace(/\s|TL|TRY|₺/giu, '').replace(/[^\d.,-]/g, '')
+  if (!raw) return null
+  if (!raw.includes(',') && /^\d{1,3}(?:\.\d{3})+$/.test(raw)) {
+    const parsed = Number(raw.replace(/\./g, ''))
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return number(value)
 }
 
 function item(description: string, quantity: number, unit: string, unitPrice: number, lineTotal: number): KalemItem {
@@ -22,8 +55,71 @@ function item(description: string, quantity: number, unit: string, unitPrice: nu
     iskonto_orani: 0, iskonto_tutari: 0, kdv_orani: 0, kdv_tutari: 0, satir_toplam: lineTotal }
 }
 
-function parseNumberedRow(cells: Cell[], quantityX: number | null): KalemItem | null {
-  if (!/^\d{1,3}$/.test(cells[0]?.str.trim() ?? '')) return null
+/** `Sıra No` (1-3 hane) hücresi. */
+const SEQUENCE = /^\d{1,3}$/
+/**
+ * Ürün/malzeme kodu.
+ *
+ * Saf rakam (`11550470`), noktalı kod (`00.02`, `Y.800.001`) veya harf-rakam
+ * karışımı (`CT-2674`) olabilir. En az bir rakam ZORUNLUDUR; böylece ürün
+ * adının ilk kelimesi (`SÜTAŞ`) yanlışlıkla kod sayılmaz.
+ */
+const PRODUCT_CODE = /^(?=[^\d]*\d)[A-Z0-9][A-Z0-9._/-]{1,24}$/iu
+/** Barkod: GTIN/EAN — 8 hane ve üstü saf rakam. */
+const BARCODE = /^\d{8,}$/
+
+/**
+ * Satırın kimlik hücrelerini (sıra no / ürün kodu / barkod) ayırıp açıklamanın
+ * başladığı indeksi ve ürün kodunu döndürür.
+ *
+ * ── NEDEN GEREKLİ ───────────────────────────────────────────────────────────
+ * Eskiden satırın `Sıra No` ile başlaması ZORUNLUYDU (`cells[0]` 1-3 hane).
+ * Perakende şablonları (Migros e-arşiv) sıra no taşımaz; satır doğrudan **ürün
+ * kodu** ile başlar: `11550470 | 08690767160189 | SÜTAŞ … | 1 | Adet | 59,50 TRY`.
+ * Bu satırlar koordinat adapter'ına hiç girmiyor, metin tabanlı yedek extractor
+ * devralıyordu. O extractor ürün kodunu ve barkodu ürün ADINA yapıştırıyor,
+ * KDV oranını sabit %20 varsayıyor ve satır toplamını `birim fiyat × 1,20`
+ * olarak UYDURUYORDU — faturada yazan tutar değil.
+ */
+function splitRowIdentity(cells: Cell[], quantityCell: number): { start: number; productCode: string | null } {
+  let index = 0
+  let productCode: string | null = null
+  if (SEQUENCE.test(cells[index]?.str.trim() ?? '')) index += 1
+  if (index < quantityCell && PRODUCT_CODE.test(cells[index]?.str.trim() ?? '')) {
+    productCode = cells[index].str.trim()
+    index += 1
+    if (index < quantityCell && BARCODE.test(cells[index]?.str.trim() ?? '')) index += 1
+  }
+  return { start: index, productCode }
+}
+
+/**
+ * KDV oranını **başlıkta ilan edilen sütundan** okur.
+ *
+ * ── NEDEN ───────────────────────────────────────────────────────────────────
+ * Eskiden oran, satırın sonundan geriye doğru "100'den küçük, en fazla iki
+ * haneli ilk sayı" aranarak bulunuyordu. `% | 20,00 | 28,33` biçiminde yazan
+ * şablonda (yüzde işareti ayrı hücre) bu arama **KDV tutarını** oran sanıyordu:
+ * gerçek oran %20 iken satıra `%28,33` yazılıyordu. Sütun kanıtı varken
+ * tahmine gerek yok.
+ */
+function vatRateFromColumn(cells: Cell[], vatRateX: number | null): number | null {
+  if (vatRateX === null) return null
+  let best: { value: number; distance: number } | null = null
+  for (const cell of cells) {
+    const raw = cell.str.trim()
+    if (raw === '%' || !/[\d]/.test(raw)) continue
+    const value = number(raw.replace('%', ''))
+    if (value === null || value < 0 || value > 100) continue
+    const distance = Math.abs(cell.x - vatRateX)
+    if (distance > 60) continue
+    if (!best || distance < best.distance) best = { value, distance }
+  }
+  return best?.value ?? null
+}
+
+function parseNumberedRow(cells: Cell[], quantityX: number | null, vatRateX: number | null): KalemItem | null {
+  if (cells.length < 3) return null
   // Miktar hücresinin kendisi birim taşımalı (1AD) veya hemen ardından ayrı birim
   // hücresi gelmelidir. Açıklamadaki seri/model/tarih sayıları bu kanıtı taşımaz.
   const quantityCell = cells.findIndex((cell, index) => {
@@ -33,23 +129,59 @@ function parseNumberedRow(cells: Cell[], quantityX: number | null): KalemItem | 
     return UNIT.test(cells[index + 1]?.str.trim() ?? '')
   })
   if (quantityCell < 2) return null
-  const productCode = /^(?:\d{4,}|\d{2,4}(?:\.\d{1,4})+)$/.test(cells[1]?.str.trim() ?? '') ? cells[1].str.trim() : null
-  const descriptionStart = productCode && /^\d{8,}$/.test(cells[2]?.str.trim() ?? '') ? 3 : productCode ? 2 : 1
-  const description = cells.slice(descriptionStart, quantityCell).map(cell => cell.str).join(' ').trim()
-  if (!description || /Kartlı\s+Ödeme\s+Hizmetine\s+Konu\s+Toplam/iu.test(description)) return null
+  // Satır ya `Sıra No` ya da ürün kodu ile başlamalı; ikisi de yoksa bu bir
+  // tablo satırı değildir (başlık altı serbest metin, dipnot vb.).
+  const startsWithIdentity =
+    SEQUENCE.test(cells[0]?.str.trim() ?? '') || PRODUCT_CODE.test(cells[0]?.str.trim() ?? '')
+  if (!startsWithIdentity) return null
+  const { start: descriptionStart, productCode } = splitRowIdentity(cells, quantityCell)
+  const rawDescription = cells.slice(descriptionStart, quantityCell).map(cell => cell.str).join(' ').trim()
+  if (/Kartlı\s+Ödeme\s+Hizmetine\s+Konu\s+Toplam/iu.test(rawDescription)) return null
+  // Metin katmanında açıklama hücresi boş kalabilir (ürün adı görsel katmanda).
+  // Böyle bir satırı ATMAK, tüm koordinat sonucunu metin tabanlı yedek
+  // extractor'a kaptırıyordu; o da KDV'yi %20 varsayıp satır toplamını
+  // uyduruyordu. Satır gerçek olduğu için ürün kodu ile temsil edilir ve
+  // uyarı bırakılır: kullanıcı açıklamayı Düzenle ile tamamlar.
+  const description = rawDescription || productCode || ''
+  if (!description) return null
   const quantity = number(cells[quantityCell].str)
   if (quantity === null || quantity <= 0) return null
   const after = cells.slice(quantityCell + 1)
   const embeddedUnit = cells[quantityCell].str.match(/(?:AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)/iu)?.[0]
   const unitCell = after.find(cell => UNIT.test(cell.str.trim()))
   const monetary = after.filter(cell => !cell.str.includes('%') && (/(?:TL|TRY|₺)/iu.test(cell.str) || /[.,]/.test(cell.str)))
-  const unitPrice = number(monetary[0]?.str ?? '') ?? 0
-  const explicitTotal = number(monetary.at(-1)?.str ?? '')
-  const result = item(description, quantity, embeddedUnit ?? unitCell?.str.trim() ?? 'Adet', unitPrice, explicitTotal ?? Math.round(quantity * unitPrice * 100) / 100)
+  const unitPrice = money(monetary[0]?.str ?? '') ?? 0
+  const explicitTotal = money(monetary.at(-1)?.str ?? '')
+  const lineTotal = explicitTotal ?? Math.round(quantity * unitPrice * 100) / 100
+  const result = item(description, quantity, embeddedUnit ?? unitCell?.str.trim() ?? 'Adet', unitPrice, lineTotal)
+  // ── İskonto: SÜTUN KANITI ile ──────────────────────────────────────────
+  // `Brüt Tutar | İskonto Tutar | İsk. Sonrası Brüt Tutar` taşıyan şablonlarda
+  // satır toplamı iskonto SONRASI tutardır. İskonto okunmadığında
+  // `miktar × birim fiyat = satır toplamı` invariant'ı ihlal görünüyor ve
+  // doğru parse edilmiş satır `line_arithmetic_mismatch` ile bloklanıyordu.
+  // Fark yalnızca gerçekten bir hücrede YAZIYORSA iskonto kabul edilir.
+  const impliedDiscount = Math.round((quantity * unitPrice - lineTotal) * 100) / 100
+  if (impliedDiscount > 0) {
+    const evidence = monetary.some(cell => {
+      const amount = money(cell.str)
+      return amount !== null && Math.abs(amount - impliedDiscount) < 0.015
+    })
+    if (evidence) {
+      result.iskonto_tutari = impliedDiscount
+      result.iskonto_orani = unitPrice > 0
+        ? Math.round((impliedDiscount / (quantity * unitPrice)) * 10000) / 100
+        : 0
+    }
+  }
   result.urun_kodu = productCode
-  const vatRate = after.map(cell => cell.str.match(/%\s*([\d.,]+)/)?.[1]).find(Boolean)
+  if (!rawDescription) result.parse_warnings = ['açıklama metin katmanında bulunamadı']
+  // Öncelik: ilan edilmiş KDV sütunu > satır içi `%20` yazımı > son çare tarama.
+  const columnRate = vatRateFromColumn(after, vatRateX)
+  const inlineRate = after.map(cell => cell.str.match(/%\s*([\d.,]+)/)?.[1]).find(Boolean)
   const trailingRate = [...after].reverse().find(cell => /^\d{1,2}(?:[.,]\d+)?$/.test(cell.str.trim()) && (number(cell.str) ?? 101) <= 100)
-  result.kdv_orani = vatRate ? number(vatRate) ?? 0 : trailingRate ? number(trailingRate.str) ?? 0 : 0
+  result.kdv_orani = columnRate ?? (inlineRate ? number(inlineRate) ?? 0 : trailingRate ? number(trailingRate.str) ?? 0 : 0)
+  // Satır KDV'si burada KDV HARİÇ varsayımıyla hesaplanır; faturanın özeti
+  // satır tutarlarının KDV dahil olduğunu gösteriyorsa `applyTaxBasis` düzeltir.
   result.kdv_tutari = Math.round(result.satir_toplam * result.kdv_orani) / 100
   return result
 }
@@ -57,12 +189,18 @@ function parseNumberedRow(cells: Cell[], quantityX: number | null): KalemItem | 
 /** Satıcıya değil kolon başlığı ve hücre tiplerine bağlı koordinat adapter'ı. */
 export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
   const items: KalemItem[] = []; let inTable = false; let unnumbered = false; let pendingDescription = ''; let quantityX: number | null = null
+  let vatRateX: number | null = null
   for (const line of lines) {
     const folded = fold(line.text)
     if (!inTable && (HEADER.test(line.text) || /URUN ACIKLAMASI|HIZMET \/ URUN ADI|MAL HIZMET|ACIKLAMA/.test(folded)) && /MIKTAR|ADET|BIRIM FIYAT|FIYAT/.test(folded)) {
       inTable = true; unnumbered = /URUN ACIKLAMASI/.test(folded) && !/(?:SIRA|\bNO\b)/.test(folded)
       quantityX = line.items.find(cell => /MIKTAR|ADET/.test(fold(cell.str)))?.x ?? null
+      vatRateX = line.items.find(cell => /KDV\s*ORANI/.test(fold(cell.str)))?.x ?? null
       continue
+    }
+    // KDV oranı başlığı çok satırlı olabilir (`KDV` / `Oranı` ayrı satırlarda).
+    if (inTable && vatRateX === null) {
+      vatRateX = line.items.find(cell => /KDV\s*ORANI/.test(fold(cell.str)))?.x ?? null
     }
     if (!inTable) continue
     if (SUMMARY.test(line.text)) break
@@ -71,12 +209,12 @@ export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
       const qtyIndex = cells.findIndex(cell => cell.x >= 150 && cell.x < 215 && number(cell.str) !== null)
       if (qtyIndex >= 1 || (qtyIndex === 0 && pendingDescription)) {
         const description = `${pendingDescription} ${cells.slice(0, qtyIndex).map(cell => cell.str).join(' ')}`.trim()
-        const quantity = number(cells[qtyIndex].str); const unitPrice = number(cells[qtyIndex + 1]?.str ?? ''); const total = number(cells.at(-1)?.str ?? '')
+        const quantity = number(cells[qtyIndex].str); const unitPrice = money(cells[qtyIndex + 1]?.str ?? ''); const total = money(cells.at(-1)?.str ?? '')
         if (description && quantity !== null && unitPrice !== null && total !== null) { items.push(item(description, quantity, Number.isInteger(quantity) ? 'Adet' : 'KG', unitPrice, total)); pendingDescription = '' }
       } else if (cells.length === 1 && cells[0].x < 150) pendingDescription = `${pendingDescription} ${cells[0].str}`.trim()
       continue
     }
-    const parsed = parseNumberedRow(cells, quantityX); if (parsed) items.push(parsed)
+    const parsed = parseNumberedRow(cells, quantityX, vatRateX); if (parsed) items.push(parsed)
   }
   return items
 }
