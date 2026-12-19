@@ -85,14 +85,32 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: profilErr.message }, { status: 500 })
   }
 
+  // ── Rol ve şube yetkisi ────────────────────────────────────────────────
+  // Bu iki insert'in hatası YUTULUYORDU. Sonuç: kullanıcı oluşuyor, API 200
+  // dönüyor, fakat kullanıcının rolü veya şube yetkisi hiç yazılmamış oluyordu.
+  // Yetkisiz kalan kullanıcı sessizce üretiliyordu; artık profil ve auth kaydı
+  // geri alınıp hata bildiriliyor.
   if (rol_id) {
-    await supabase.from('kullanici_rolleri').insert({ kullanici_id: authData.user.id, rol_id })
+    const { error: rolErr } = await supabase
+      .from('kullanici_rolleri')
+      .insert({ kullanici_id: authData.user.id, rol_id })
+    if (rolErr) {
+      await supabase.from('kullanici_profiller').delete().eq('id', authData.user.id)
+      await supabase.auth.admin.deleteUser(authData.user.id)
+      return NextResponse.json({ error: `Rol atanamadı: ${rolErr.message}` }, { status: 500 })
+    }
   }
 
   if (Array.isArray(sube_ids) && sube_ids.length > 0) {
-    await supabase.from('kullanici_sube_yetkileri').insert(
+    const { error: subeErr } = await supabase.from('kullanici_sube_yetkileri').insert(
       sube_ids.map((sube_id: string) => ({ kullanici_id: authData.user.id, sube_id })),
     )
+    if (subeErr) {
+      await supabase.from('kullanici_rolleri').delete().eq('kullanici_id', authData.user.id)
+      await supabase.from('kullanici_profiller').delete().eq('id', authData.user.id)
+      await supabase.auth.admin.deleteUser(authData.user.id)
+      return NextResponse.json({ error: `Şube yetkisi atanamadı: ${subeErr.message}` }, { status: 500 })
+    }
   }
 
   return NextResponse.json({ id: authData.user.id })

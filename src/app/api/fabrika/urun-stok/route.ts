@@ -41,7 +41,9 @@ export async function POST(req: NextRequest) {
   if (upsertErr) return NextResponse.json({ error: upsertErr.message }, { status: 500 })
 
   // Log to depo_hareketleri
-  await supabase.from('depo_hareketleri').insert({
+  // Hata YUTULMAZ: stok güncellenip hareket kaydı yazılmazsa envanter ile
+  // hareket geçmişi ayrışır ve fark bir daha izlenemez.
+  const { error: hareketErr } = await supabase.from('depo_hareketleri').insert({
     hareket_tipi: hareket_tipi ?? 'giris',
     kaynak: 'urun',
     kaynak_id: urun_id,
@@ -50,6 +52,12 @@ export async function POST(req: NextRequest) {
     referans_no: referans_no || null,
     aciklama: aciklama || null,
   })
+  if (hareketErr) {
+    return NextResponse.json(
+      { error: `Stok güncellendi fakat depo hareketi kaydedilemedi: ${hareketErr.message}` },
+      { status: 500 },
+    )
+  }
 
   return NextResponse.json({ success: true, yeniStok })
 }

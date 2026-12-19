@@ -3,7 +3,9 @@ import { createServiceClient } from '@/lib/supabase/service'
 import { getCurrentAccess } from '@/lib/auth/authorization'
 import { APP_MODULES } from '@/lib/auth/modules'
 
-const MODULE_KEYS = new Set(APP_MODULES.map(module => module.key))
+// Set<string> olarak tutulur: gelen gövdedeki serbest metin, 'as any' cast'i
+// olmadan doğrudan sorgulanabilsin.
+const MODULE_KEYS: ReadonlySet<string> = new Set<string>(APP_MODULES.map(module => module.key))
 
 type PermissionBody = {
   rol_id?: string
@@ -23,7 +25,7 @@ export async function PATCH(req: NextRequest) {
   if (!rol_id || !modul_adi) {
     return NextResponse.json({ error: 'Rol ve modül zorunlu' }, { status: 400 })
   }
-  if (!MODULE_KEYS.has(modul_adi as any)) {
+  if (!MODULE_KEYS.has(modul_adi)) {
     return NextResponse.json({ error: 'Geçersiz modül' }, { status: 400 })
   }
 
@@ -41,9 +43,18 @@ export async function PATCH(req: NextRequest) {
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
 
-  await supabase
+  // İzinler İKİ tabloda tutuluyor; ikincinin hatası yutuluyordu. Sonuç:
+  // `modul_izinleri` güncelleniyor, `rol_yetkileri` eski kalıyor ve ekran
+  // "kaydedildi" diyordu. Yetki tablolarının ayrışması sessizce oluyordu.
+  const { error: mirrorError } = await supabase
     .from('rol_yetkileri')
     .upsert(payload, { onConflict: 'rol_id,modul_adi' })
+  if (mirrorError) {
+    return NextResponse.json(
+      { error: `İzin yansıtılamadı (rol_yetkileri): ${mirrorError.message}` },
+      { status: 500 },
+    )
+  }
 
   return NextResponse.json(data)
 }

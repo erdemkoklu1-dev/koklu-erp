@@ -246,7 +246,15 @@ export async function POST(req: NextRequest) {
       }
     } catch (err: unknown) {
       if (createdInvoiceIds.length > 0) {
-        await supabase.from('invoices').delete().in('id', createdInvoiceIds)
+        const { error: rollbackError } = await supabase.from('invoices').delete().in('id', createdInvoiceIds)
+        if (rollbackError) {
+          // Geri alma da başarısızsa yarım kalan faturalar DB'de kalır; bunun
+          // iz bırakmadan geçmesi kabul edilemez.
+          console.error(
+            `[gelen-pdf-save] ROLLBACK BAŞARISIZ — ${createdInvoiceIds.length} fatura DB'de kaldı:`,
+            rollbackError.message,
+          )
+        }
       }
       const msg = err instanceof Error ? err.message : String(err)
       return NextResponse.json({ error: msg }, { status: 500 })

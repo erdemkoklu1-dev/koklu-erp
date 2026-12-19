@@ -765,7 +765,15 @@ export async function createOnKayitFromTeslimatKalem(kalemId: string, input: {
     .single()
   if (error) throw error
 
-  await supabase.from('teslimatlar').update({ on_kayit_olusturuldu: true }).eq('id', teslimat.id)
+  // Ön kayıt işareti YAZILAMAZSA sessizce geçilemez: işaret yoksa aynı teslimat
+  // ikinci kez aktarılır ve mükerrer ön kayıt oluşur. Hata yukarı taşınır.
+  const { error: markerError } = await supabase
+    .from('teslimatlar')
+    .update({ on_kayit_olusturuldu: true })
+    .eq('id', teslimat.id)
+  if (markerError) {
+    throw new Error(`Ön kayıt oluşturuldu fakat teslimat işaretlenemedi: ${markerError.message}`)
+  }
 
   return { id: onKayit.id as string, created: true }
 }
@@ -824,18 +832,27 @@ export async function createTeslimat(input: TeslimatInput, userId?: string | nul
 
   if (kalemError) throw kalemError
 
-  await supabase.from('teslimat_durum_gecmisi').insert({
+  // Durum geçmişi yazılamazsa teslimatın izlenebilirliği kaybolur; hata
+  // yutulmaz. (Eskiden dönüş değeri hiç okunmuyordu.)
+  const { error: gecmisError } = await supabase.from('teslimat_durum_gecmisi').insert({
     teslimat_id: teslimat.id,
     yeni_durum: input.durum,
     aciklama: 'Teslimat oluşturuldu',
     created_by: userId ?? null,
   })
+  if (gecmisError) throw gecmisError
 
   await applyKalemSideEffects(teslimat, input, kalemler ?? [])
 
   const onKayitOlustu = await createOnKayitlarForTeslimat(teslimat, input, kalemler ?? [])
   if (onKayitOlustu) {
-    await supabase.from('teslimatlar').update({ on_kayit_olusturuldu: true }).eq('id', teslimat.id)
+    const { error: markerError } = await supabase
+      .from('teslimatlar')
+      .update({ on_kayit_olusturuldu: true })
+      .eq('id', teslimat.id)
+    if (markerError) {
+      throw new Error(`Ön kayıt oluşturuldu fakat teslimat işaretlenemedi: ${markerError.message}`)
+    }
   }
 
   return teslimat
@@ -956,7 +973,11 @@ export async function updateTeslimat(
         (kalemler ?? []) as PersistedKalem[],
       )
       if (onKayitOlustu) {
-        await supabase.from('teslimatlar').update({ on_kayit_olusturuldu: true }).eq('id', id)
+        const { error: markerError } = await supabase
+          .from('teslimatlar')
+          .update({ on_kayit_olusturuldu: true })
+          .eq('id', id)
+        if (markerError) throw markerError
         onKayitStatus = 'created'
       }
     } catch (error) {

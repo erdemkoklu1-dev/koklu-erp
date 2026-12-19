@@ -49,23 +49,39 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           .eq('id', item.hammadde_id)
           .single()
 
+        // ── Stok yazmalarında hata YUTULMAZ ────────────────────────────
+        // Bu blokta hammadde düşümü, üretim hareketi ve depo hareketi
+        // yazmalarının HİÇBİRİNİN hatası kontrol edilmiyordu. Sonuç: üretim
+        // emri "tamamlandı" işaretleniyor, API 200 dönüyor, ama hammadde
+        // stoğu düşmemiş veya depo hareketi hiç yazılmamış olabiliyordu —
+        // stok envanteri sessizce tutarsızlaşıyordu.
         if (hammadde) {
-          await supabase
+          const { error: stokErr } = await supabase
             .from('hammaddeler')
             .update({ mevcut_stok: Math.max(0, Number(hammadde.mevcut_stok) - kullanilanMiktar) })
             .eq('id', item.hammadde_id)
+          if (stokErr) {
+            return NextResponse.json(
+              { error: `Hammadde stoğu düşülemedi: ${stokErr.message}` },
+              { status: 500 },
+            )
+          }
         }
 
-        // Log to uretim_hareketleri
-        await supabase.from('uretim_hareketleri').insert({
+        const { error: uretimHareketErr } = await supabase.from('uretim_hareketleri').insert({
           uretim_emri_id: id,
           hammadde_id: item.hammadde_id,
           kullanilan_miktar: kullanilanMiktar,
           tarih: today,
         })
+        if (uretimHareketErr) {
+          return NextResponse.json(
+            { error: `Üretim hareketi kaydedilemedi: ${uretimHareketErr.message}` },
+            { status: 500 },
+          )
+        }
 
-        // Log to depo_hareketleri
-        await supabase.from('depo_hareketleri').insert({
+        const { error: depoCikisErr } = await supabase.from('depo_hareketleri').insert({
           hareket_tipi: 'cikis',
           kaynak: 'hammadde',
           kaynak_id: item.hammadde_id,
@@ -74,19 +90,28 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           referans_no: emir.emir_no,
           aciklama: `Üretim emri: ${emir.emir_no}`,
         })
+        if (depoCikisErr) {
+          return NextResponse.json(
+            { error: `Depo çıkış hareketi kaydedilemedi: ${depoCikisErr.message}` },
+            { status: 500 },
+          )
+        }
       }
     }
 
     // Add to urun_stok
-    await supabase
+    const { error: urunStokErr } = await supabase
       .from('urun_stok')
       .upsert(
         { urun_id: emir.urun_id, stok_adedi: Number(emir.miktar), updated_at: new Date().toISOString() },
         { onConflict: 'urun_id' }
       )
+    if (urunStokErr) {
+      return NextResponse.json({ error: `Ürün stoğu güncellenemedi: ${urunStokErr.message}` }, { status: 500 })
+    }
 
     // Also log finished goods to depo_hareketleri
-    await supabase.from('depo_hareketleri').insert({
+    const { error: depoGirisErr } = await supabase.from('depo_hareketleri').insert({
       hareket_tipi: 'giris',
       kaynak: 'urun',
       kaynak_id: emir.urun_id,
@@ -95,6 +120,12 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       referans_no: emir.emir_no,
       aciklama: `Üretim tamamlandı: ${emir.emir_no}`,
     })
+    if (depoGirisErr) {
+      return NextResponse.json(
+        { error: `Depo giriş hareketi kaydedilemedi: ${depoGirisErr.message}` },
+        { status: 500 },
+      )
+    }
   }
 
   const { data, error } = await supabase

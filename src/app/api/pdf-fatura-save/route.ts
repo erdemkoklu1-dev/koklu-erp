@@ -189,10 +189,22 @@ export async function POST(req: NextRequest) {
     } catch (err: unknown) {
       // Rollback
       if (createdInvoiceIds.length > 0) {
-        await supabase.from('invoices').delete().in('id', createdInvoiceIds)
+        const { error: invoiceRollbackError } = await supabase.from('invoices').delete().in('id', createdInvoiceIds)
+        if (invoiceRollbackError) {
+          console.error(
+            `[pdf-fatura-save] ROLLBACK BAŞARISIZ — ${createdInvoiceIds.length} fatura DB'de kaldı:`,
+            invoiceRollbackError.message,
+          )
+        }
       }
       if (createdCustomerIds.length > 0) {
-        await supabase.from('customers').delete().in('id', createdCustomerIds)
+        const { error: customerRollbackError } = await supabase.from('customers').delete().in('id', createdCustomerIds)
+        if (customerRollbackError) {
+          console.error(
+            `[pdf-fatura-save] ROLLBACK BAŞARISIZ — ${createdCustomerIds.length} müşteri DB'de kaldı:`,
+            customerRollbackError.message,
+          )
+        }
       }
       const msg = err instanceof Error ? err.message : String(err)
       return NextResponse.json({ error: msg }, { status: 500 })

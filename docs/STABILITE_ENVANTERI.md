@@ -190,3 +190,121 @@ olması ve giden/gelen durum mantığının **iki ayrı kopya** halinde yaşamas
 | A6 | Gelen corpus (`gelen-faturalar-2026-07-ilk15gun.zip`) hiçbir testte kullanılmıyor | yüksek |
 | A7 | Ölü route'lar: `efatura-import`, `gelen-fatura-import` | düşük |
 | A8 | `fatura-import/page.tsx` 2889 satır, giden/gelen mantığı iki kopya | orta |
+
+---
+
+# Faz 4 — Genel Stabilite Taraması
+
+> Tarih: 2026-12-20. Tarama Faz 3 sonrası (`ba2e091`) commit üzerinde yapıldı.
+
+## 9. Kalite kapıları (Faz 4.1)
+
+| Kapı | Sonuç | Not |
+| --- | --- | --- |
+| `npm run typecheck` | **PASS** (0 hata) | |
+| `npm test` | **PASS** — 475 test / 106 suite | Faz 0'da 375 idi; +100 test eklendi |
+| `npm run build` | **PASS** | bkz. §13 A12 disk notu |
+| `npm run db:types:drift` | **PASS** — drift yok (72 tablo, 9 enum) | |
+| `npm run corpus:gelen` | **PASS** — 15/15 fatura, 89/89 kalem, oracle 2/2, 0 alan hatası | private fixture gerekir |
+| `npm run corpus:giden` | **PASS** — 20/20 fatura, 0 hata | private fixture gerekir |
+| `npm run lint` | **FAIL** — 421 error / 73 warning | §13 açık iş A1 |
+| `npm run db:types:check` | **BLOKE (bilinçli)** | §13 açık iş A2 |
+
+Lint, Faz 0'daki 440 error'dan 421'e indi. Fark, bu görevde dokunulan dosyalardaki
+temizlikten geliyor; **dokunulan hiçbir dosyada lint hatası bırakılmadı**:
+
+```
+$ npx eslint "src/app/(dashboard)/cari-hesap/fatura-import" src/lib/invoice-import \
+             src/lib/invoice-parse src/lib/gelen-fatura-parser-v2 scripts tests
+→ 0 sorun
+```
+
+## 10. Supabase şema uyumu (Faz 4.2)
+
+### Tablo adları
+
+- Kodda `.from()` ile kullanılan **69 tablo** generated tiplerle karşılaştırıldı.
+  Yalnız ikisi tip yüzeyinde yok: `device_types` (gerçek kullanım,
+  `devices/new/page.tsx:101`) ve `service_form_photos` (yalnızca yorum satırında,
+  `service-forms/[id]/delete-action.ts:29`). İkisi de A2'nin kapsamında.
+- **`faturalar` / `gelen_faturalar` tutarsızlığı YOK**: kodda bu adlarla hiçbir
+  sorgu yapılmıyor, her yerde `invoices` + `invoice_type` filtresi kullanılıyor.
+  `lib/backup/config.ts` içindeki `faturalar`/`gelen_faturalar` adları **export
+  anahtarıdır**, tablo adı değil:
+  `{ key: 'faturalar', table: 'invoices', filters: [{ column: 'invoice_type', value: 'satis' }] }`.
+- **`payments` / `odemeler` tutarsızlığı YOK**: 9 çağrı yerinin tamamı `payments`.
+
+### Olmayan kolona `.order()` / `.eq()`
+
+Tarama 73 bulgu üretti; **hepsi** `customers`, `devices`, `service_forms`,
+`service_form_items` tablolarında. Bu dört tablonun generated tipi EKSİK
+(CREATE TABLE migration'ı repoda yok — A2), bu yüzden bulgular gerçek hata
+değil, **doğrulanamazlık**tır. Tipi tam olan 68 tablodan **hiçbirinde** olmayan
+kolona `order`/`eq` yok.
+
+### RLS DELETE kapsaması
+
+RLS açık 64 tablonun 48'inde DELETE'i kapsayan politika var (`FOR ALL` veya
+`FOR DELETE`; `FOR` yazmayan politika PostgreSQL'de `FOR ALL` sayılır).
+Kapsaması olmayan **17 tablo**:
+
+`aggregate_idempotency`, `backup_jobs`, `backup_logs`, `backup_restores`,
+`backup_settings`, `firmalar`, `giris_kayitlari`, `invoice_brokers`,
+`kullanici_profiller`, `kullanici_rolleri`, `kullanici_sube_yetkileri`,
+`modul_izinleri`, `rol_yetkileri`, `roller`, `service_form_items`,
+`tenant_remediation_findings`, `teslimat_takip_kapatma`
+
+Bunlardan uygulamanın gerçekten DELETE ettiği **yalnız ikisi** var:
+`kullanici_rolleri` ve `kullanici_sube_yetkileri` (`api/yonetim/users*`). Her iki
+route da `createServiceClient()` kullanıyor; **service role RLS'i baypas eder**,
+dolayısıyla işlevsel bir kırılma yok. Kalanlar append-only denetim/yedek
+tabloları. Bu bir derinlemesine-savunma eksiği olarak A9'a yazıldı; politika
+eklemek prod migration gerektirdiği için bu görevde yapılmadı.
+
+## 11. Sessiz yutulan Supabase hataları (Faz 4.3)
+
+Tarama, yazma işlemlerinde (`insert`/`update`/`upsert`/`delete`) **96 bulgu**
+üretti (90 "error hiç alınmıyor", 6 "alınıp kontrol edilmiyor").
+Yüksek önemli olanlar **düzeltildi**:
+
+| Dosya | Sorun | Etki | Durum |
+| --- | --- | --- | --- |
+| `api/yonetim/users/route.ts` | Rol ve şube yetkisi insert hatası yutuluyordu | Kullanıcı oluşuyor, API 200 dönüyor, fakat **rolsüz/yetkisiz** kalıyordu | düzeltildi (hata → auth + profil geri alınır) |
+| `api/yonetim/users/[id]/route.ts` | Rol/şube sil+ekle akışında hiçbir hata kontrol edilmiyordu | Güncelleme sonrası kullanıcı rolsüz kalabiliyor, API yine `{ ok: true }` dönüyordu | düzeltildi |
+| `api/yonetim/role-permissions/route.ts` | `rol_yetkileri` upsert hatası yutuluyordu | İzinler iki tabloda tutuluyor; ikincisi eski kalıp ekran "kaydedildi" diyordu | düzeltildi |
+| `api/fabrika/uretim-emirleri/[id]/durum/route.ts` | Hammadde düşümü, üretim hareketi ve depo hareketi hatalarının hiçbiri kontrol edilmiyordu | Üretim "tamamlandı" işaretleniyor ama **stok düşmemiş** olabiliyordu | düzeltildi |
+| `api/fabrika/urun-stok/route.ts` | `depo_hareketleri` insert hatası yutuluyordu | Stok güncelleniyor, hareket geçmişi yazılmıyordu → envanter ile geçmiş ayrışıyordu | düzeltildi |
+| `lib/teslimatlar.ts` (3 yer) | `on_kayit_olusturuldu` işaret güncellemesi hatası yutuluyordu | İşaret yazılmazsa aynı teslimat ikinci kez aktarılıp **mükerrer ön kayıt** oluşuyordu | düzeltildi |
+| `lib/teslimatlar.ts` | `teslimat_durum_gecmisi` insert hatası yutuluyordu | Durum geçmişi sessizce kayboluyordu | düzeltildi |
+| `api/gelen-pdf-save` | `invoice_items` insert hatası yalnız loglanıyordu | **Kalemsiz fatura** kaydediliyordu | Faz 1'de düzeltildi (throw → rollback) |
+| `api/gelen-pdf-save`, `api/pdf-fatura-save` | Rollback hatası görünmezdi | Geri alma başarısız olursa yarım kayıtlar izsiz kalıyordu | düzeltildi (açık `ROLLBACK BAŞARISIZ` logu) |
+
+Kalan ~85 bulgu düşük/orta önemde (denetim logu insert'leri:
+`giris_kayitlari`, `hatirlatma_kayitlari`; `tenant-create` kurulum akışı).
+A10'a yazıldı.
+
+## 12. Bilinen açık işlerin güncel durumu (Faz 4.4)
+
+| Konu | Durum | Kanıt |
+| --- | --- | --- |
+| Anasayfa KPI kartları | **doğrulandı** | `(dashboard)/dashboard/page.tsx` — müşteri, yeni müşteri, servis formu, bekleyen servis, teslimat, müşteri talebi, planlı iş, teknik rapor ve cihaz sayaçlarının tamamı gerçek sorgu; hepsi `applyTenantScope` + `applyBranchScope` ile kapsamlanmış. Sabit/placeholder değer yok. |
+| Gelir/Gider sayfasının faturalara bağlı olmaması | **doğrulandı — bağlı** | `cari-hesap/gelir-gider/page.tsx` 7 ayrı `from('invoices')` sorgusu + `fixed_expenses`. |
+| Giriş kayıtları temizleme cron'u | **doğrulandı** | `api/cron/cleanup-logs` 15 günden eski `giris_kayitlari` kayıtlarını siliyor; `vercel.json` içinde `0 3 * * *` tanımlı; GET `CRON_SECRET` ile, POST admin oturumu ile korunuyor; silme hatası kontrol ediliyor. |
+| Yedekleme (`service_form_items`) | **doğrulandı** | `lib/backup/config.ts` export tablosu, `backup/dry-run/route.ts` RESTORABLE_TABLES, `backup/restore-service-forms/route.ts` parent-missing / duplicate ayrımıyla geri yükleme. |
+
+## 13. Açık iş listesi (güncel)
+
+| # | Konu | Önem | Durum |
+| --- | --- | --- | --- |
+| A1 | Repo geneli 421 lint error — 371'i `@typescript-eslint/no-explicit-any` | orta | **açık**. Dokunulan dosyalarda 0. Kapatma: modül modül `any` daraltması; tek seferde yapılacak iş değil. |
+| A2 | `db:types:check` bloke — `customers`, `devices`, `service_forms`, `service_form_items` CREATE TABLE migration'ı yok | yüksek | **açık**. §10'daki 73 "olmayan kolon" bulgusunun tamamı bunun sonucu. Kapatma: eksik migration'ları ekleyin veya staging Gate 0'dan schema-only tanım alın. |
+| A3 | Tenant migration'da sessizce atlanan 12 tablo adı (`firma_id` eklenmemiş) | yüksek | **açık**. `npm run db:types:drift` uyarısı. |
+| A4 | `gelen-pdf-save` atomik RPC kullanmıyor | yüksek | **taslak hazır** — `db/incoming_invoice_import_atomic_draft.sql`, onay bekliyor. Uygulama tarafı rollback'i artık görünür hata basıyor. |
+| A5 | `gelen-pdf-save` `invoice_items` hatasını yutuyor | yüksek | **düzeltildi** (Faz 1) |
+| A6 | Gelen corpus hiçbir testte kullanılmıyor | yüksek | **düzeltildi** (Faz 3 — `tests/private-corpus.test.ts`, `npm run corpus:gelen`) |
+| A7 | Ölü route'lar | düşük | **düzeltildi** (Faz 2 — 4 route silindi, `pdf-debug` production'da 404) |
+| A8 | `fatura-import/page.tsx` 2889 satır, mantık iki kopya | orta | **düzeltildi** (Faz 2 — 64 satır + 9 modül, tek `computeRowState`) |
+| A9 | 17 tabloda RLS DELETE politikası yok | orta | **açık**. İşlevsel kırılma yok (service role baypas ediyor); derinlemesine savunma eksiği. Prod migration gerektiriyor. |
+| A10 | ~85 düşük/orta önemli sessiz Supabase hatası (denetim logları, `tenant-create`) | orta | **açık**. Yüksek önemliler §11'de düzeltildi. |
+| A11 | `react-hooks/purity` 13, `set-state-in-effect` 14, `exhaustive-deps` 25 uyarısı | orta | **açık**. Dokunulan dosyalardakiler düzeltildi; `VergiClient.tsx` içindeki koşullu `useState` (`rules-of-hooks` ihlali) **düzeltildi** — mod değişiminde React "Rendered fewer hooks than expected" ile patlayabilirdi. |
+| A12 | **Geliştirme makinesinde disk dolu** (`C:` %100) | yüksek | **açık — kullanıcı eylemi gerekir**. Tarama sırasında `sort: No space left on device` alındı; `.next` (201 MB) silinerek yer açıldı. Proje dizini dışında temizlik gerekiyor. |

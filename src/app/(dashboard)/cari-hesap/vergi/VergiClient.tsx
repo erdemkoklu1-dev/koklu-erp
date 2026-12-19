@@ -19,6 +19,26 @@ export default function VergiClient(props: Props) {
   const router = useRouter()
   const supabase = createClient()
 
+  const isEdit = props.mode === 'edit'
+  const d = isEdit ? props.declaration : null
+
+  // ── Hook sırası KOŞULA BAĞLI OLAMAZ ──────────────────────────────────────
+  // Bu `useState`, aşağıdaki `props.mode === 'seed'` erken dönüşünün ALTINDAYDI
+  // (react-hooks/rules-of-hooks). Bileşen bir render'da 'seed', diğerinde 'add'
+  // modunda çağrılsaydı hook sayısı değişir ve React "Rendered fewer hooks than
+  // expected" ile patlardı. Hook artık koşulsuz, en üstte.
+  const [form, setForm] = useState({
+    tax_type: d?.tax_type ?? 'kdv',
+    period_month: String(d?.period_month ?? ''),
+    due_date: d?.due_date ?? '',
+    declaration_date: d?.declaration_date ?? '',
+    base_amount: String(d?.base_amount ?? ''),
+    tax_amount: String(d?.tax_amount ?? ''),
+    paid_amount: String(d?.paid_amount ?? '0'),
+    status: d?.status ?? 'hazirlanacak',
+    notes: d?.notes ?? '',
+  })
+
   if (props.mode === 'seed') {
     const { year: seedYear, calendarData } = props
     async function handleSeed() {
@@ -36,21 +56,6 @@ export default function VergiClient(props: Props) {
       </button>
     )
   }
-
-  const isEdit = props.mode === 'edit'
-  const d = isEdit ? props.declaration : null
-
-  const [form, setForm] = useState({
-    tax_type: d?.tax_type ?? 'kdv',
-    period_month: String(d?.period_month ?? ''),
-    due_date: d?.due_date ?? '',
-    declaration_date: d?.declaration_date ?? '',
-    base_amount: String(d?.base_amount ?? ''),
-    tax_amount: String(d?.tax_amount ?? ''),
-    paid_amount: String(d?.paid_amount ?? '0'),
-    status: d?.status ?? 'hazirlanacak',
-    notes: d?.notes ?? '',
-  })
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
