@@ -26,8 +26,13 @@ import { join } from 'node:path'
  * sorguları şemayı TANIMLAMAZ; içlerindeki ifadeler tip üretimine karışmamalıdır.
  */
 const EXCLUDED_PREFIXES = ['staging_', 'rls_', 'tenant_rls_', 'read_only_']
-/** Test harness'leri şema TANIMLAMAZ; fikstürleri ve `pg_temp` yardımcıları tip yüzeyine girmemeli. */
-const EXCLUDED_SUFFIXES = ['_tests.sql', '_test.sql']
+/**
+ * Test harness'leri şema TANIMLAMAZ; fikstürleri ve `pg_temp` yardımcıları tip
+ * yüzeyine girmemeli. `_draft.sql` ile biten dosyalar da UYGULANMAMIŞ
+ * tasarımlardır: `supabase/migrations/` altına taşınıp gerçekten çalıştırılana
+ * kadar şema kaynağı sayılmazlar.
+ */
+const EXCLUDED_SUFFIXES = ['_tests.sql', '_test.sql', '_draft.sql']
 const EXCLUDED_FILES = new Set([
   'tenant_audit_checks.sql',
   'tenant_rls_policy_draft.sql',
