@@ -3,6 +3,7 @@ import { createServiceClient } from '@/lib/supabase/service'
 import { assertBranchBelongsToFirma, assertCustomerBelongsToFirma, requireCurrentTenantActor } from '@/lib/auth/tenant-scope'
 import { matchCustomerForImport, normalizeCustomerTaxNo } from '@/lib/customer-matching'
 import { importInvoiceAtomically } from '@/lib/invoice-import/atomic-service'
+import { formatSaveRowError, validateSaveRow } from '@/lib/invoice-import/preview-row-state'
 
 export type PdfInvoiceItem = {
   urun_adi: string
@@ -94,12 +95,39 @@ export async function POST(req: NextRequest) {
 
     try {
       for (const row of rows) {
-        // ── Duplicate kontrolü ────────────────────────────────────
-        const normalizedInvoiceNo = normNo(row.fatura_no)
-        if (!row.fatura_no || existingNos.has(normalizedInvoiceNo)) {
+        // ── Sunucu tarafı doğrulama ───────────────────────────────
+        // Önizleme ile aynı kural seti; istemci doğrulamasına güvenilmez.
+        // Eskiden fatura no'su olmayan satır sessizce "atlandı" sayılıyordu;
+        // artık satır bazlı anlaşılır bir hata dönüyor.
+        const blocking = validateSaveRow({
+          direction: 'giden',
+          faturaNo: row.fatura_no,
+          faturaTarihi: row.fatura_tarihi,
+          toplamTutar: row.odenecek_tutar,
+          kalemler: row.kalemler,
+          karsiTarafAdi: row.musteri_adi,
+          karsiTarafVkn: row.musteri_vkn,
+          subeId: row.sube_id,
+        })
+        if (blocking.length > 0) {
           results.push({
             filename:     row.filename,
             fatura_no:    row.fatura_no ?? '',
+            musteri_adi:  row.musteri_adi,
+            status:       'hata',
+            musteri_yeni: false,
+            cihaz_sayisi: 0,
+            error:        formatSaveRowError(blocking),
+          })
+          continue
+        }
+
+        // ── Duplicate kontrolü ────────────────────────────────────
+        const normalizedInvoiceNo = normNo(row.fatura_no)
+        if (existingNos.has(normalizedInvoiceNo)) {
+          results.push({
+            filename:     row.filename,
+            fatura_no:    row.fatura_no,
             musteri_adi:  row.musteri_adi,
             status:       'atilandi',
             musteri_yeni: false,

@@ -60,17 +60,13 @@ function applyPostProcessing(parsed: LegacyParseResult): LegacyParseResult {
 
   const result = { ...parsed }
 
-  if (!result.fatura_no) {
-    const base = result.filename
-      .replace(/\.pdf$/i, '')
-      .replace(/[^a-zA-Z0-9ÇĞİÖŞÜçğışöşü-]/g, '-')
-      .replace(/-+/g, '-')
-      .slice(0, 50)
-    result.fatura_no = `IMP-${base}`
-    if (result.hata && /fatura numara/i.test(result.hata)) {
-      result.hata = null
-    }
-  }
+  // Fatura numarası UYDURULMAZ.
+  //
+  // Eskiden burada `IMP-<dosyaadı>` üretiliyor ve "fatura numarası bulunamadı"
+  // hatası siliniyordu. Bunun iki sonucu vardı: (1) duplicate kontrolü etkisiz
+  // kalıyordu çünkü her dosya adı benzersiz bir numara üretiyordu, (2) kullanıcı
+  // numaranın okunamadığını hiç öğrenmiyordu. Artık alan boş bırakılır; önizleme
+  // `MISSING_INVOICE_NO` gösterir ve kullanıcı Düzenle ile girer.
 
   if (result.satici_adi && result.satici_adi.includes('@')) {
     const domain = result.satici_adi.split('@')[1]?.split('.')[0] ?? ''

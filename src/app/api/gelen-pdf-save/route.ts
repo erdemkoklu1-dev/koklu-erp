@@ -5,6 +5,7 @@ import { isOwnCompanySupplierName } from '@/lib/gelen-fatura-parser-v2/supplierC
 import { getCurrentAccess } from '@/lib/auth/authorization'
 import { EMPTY_BRANCH_ID, resolveBranchFilter } from '@/lib/auth/branch-scope'
 import { assertBranchBelongsToFirma, requireCurrentFirmaId } from '@/lib/auth/tenant-scope'
+import { formatSaveRowError, validateSaveRow } from '@/lib/invoice-import/preview-row-state'
 
 export type GelenPdfItem = {
   urun_adi: string
@@ -101,10 +102,34 @@ export async function POST(req: NextRequest) {
 
     try {
       for (const row of rows) {
-        // Fatura no yoksa dosya adından üret
-        if (!row.fatura_no) {
-          const base = row.filename.replace(/\.pdf$/i, '').replace(/[^a-zA-Z0-9ÇĞİÖŞÜçğışöşü]/g, '-')
-          row.fatura_no = `PDF-${base}`.slice(0, 80)
+        // ── Sunucu tarafı doğrulama ───────────────────────────────────────
+        // İstemci doğrulamasına GÜVENİLMEZ. Önizlemedeki ile aynı kural seti
+        // burada da uygulanır.
+        //
+        // Eskiden fatura no yoksa dosya adından `PDF-<dosyaadı>` üretiliyordu:
+        // bu, okunamamış bir faturayı sessizce "geçerli" yapıyor ve duplicate
+        // kontrolünü işe yaramaz hâle getiriyordu. Artık reddediliyor.
+        const blocking = validateSaveRow({
+          direction: 'gelen',
+          faturaNo: row.fatura_no,
+          faturaTarihi: row.fatura_tarihi,
+          toplamTutar: row.odenecek_tutar,
+          kalemler: row.kalemler,
+          karsiTarafAdi: row.satici_adi,
+          karsiTarafVkn: row.satici_vkn,
+          subeId: row.sube_id,
+        })
+        if (blocking.length > 0) {
+          results.push({
+            filename:     row.filename,
+            fatura_no:    row.fatura_no ?? '',
+            satici_adi:   row.satici_adi ?? '',
+            status:       'hata',
+            tedarikci_yeni: false,
+            gider_kategorisi: row.gider_kategorisi,
+            error:        formatSaveRowError(blocking),
+          })
+          continue
         }
 
         // Duplicate kontrolü
@@ -203,7 +228,9 @@ export async function POST(req: NextRequest) {
 
           const { error: itemErr } = await supabase.from('invoice_items').insert(itemRows)
           if (itemErr) {
-            console.error(`[gelen-pdf-save] invoice_items hatası (${row.fatura_no}):`, itemErr.message)
+            // Kalem yazılamadıysa fatura da geçerli değildir: hata YUTULMAZ,
+            // dıştaki catch tüm batch'i geri alır.
+            throw new Error(`Fatura kalemleri kaydedilemedi (${row.fatura_no}): ${itemErr.message}`)
           }
         }
 

@@ -7,8 +7,19 @@ import { useSearchParams } from 'next/navigation'
 import { detectBranch } from '@/lib/invoice-ai-parser'
 import { inferCityFromAddress } from '@/lib/branches/branch-inference'
 import { matchExistingSupplier, normalizeSupplierName, normalizeSupplierTaxNo, type SupplierMatchMethod } from '@/lib/gelen-fatura-supplier-matching'
-import { isOwnCompanySupplierName } from '@/lib/gelen-fatura-parser-v2/supplierClassifier'
 import { matchCustomerForImport, type CustomerMatchCandidate } from '@/lib/customer-matching'
+import {
+  branchSourceLabel,
+  computeRowState,
+  resolveBranch,
+  summarizeIssues,
+  type BranchSource,
+  type Issue,
+  type PreviewImportStatus,
+  type PreviewParseStatus,
+  type PreviewRowStatus,
+} from '@/lib/invoice-import/preview-row-state'
+import { debugImport, maskName, maskTaxNo } from '@/lib/invoice-import/debug-log'
 
 // ---- Yardımcı fonksiyonlar ----
 
@@ -118,10 +129,18 @@ type ParsedInvoice = {
   parse_uyarilari?: string[]
 }
 
-type PdfRowStatus = 'eklenecek' | 'yeni_musteri' | 'supheli_eslesme' | 'duplicate' | 'hata'
+type PdfRowStatus = PreviewRowStatus
 
 type PdfPreviewRow = ParsedInvoice & {
   rowStatus: PdfRowStatus
+  parseStatus: PreviewParseStatus
+  importStatus: PreviewImportStatus
+  /** `computeRowState` çıktısı — gelen tarafla aynı sözleşme. */
+  issues: Issue[]
+  /** Müşteri eşleşmesi: giden tarafta `suspicious` kullanıcı seçimi bekler. */
+  customerMatchStatus: 'existing' | 'new' | 'suspicious'
+  duplicate: boolean
+  parseFailed: boolean
   editedName: string
   editedVkn: string
   editedFaturaNo: string
@@ -129,11 +148,44 @@ type PdfPreviewRow = ParsedInvoice & {
   editedVade: string
   editedTutar: string
   sube_id: string | null
+  subeSource: BranchSource
   expanded: boolean
   customerMatchMessage?: string
   customerMatchCandidates?: CustomerMatchCandidate[]
   selectedCustomerId?: string | null
   forceNewCustomer?: boolean
+}
+
+/**
+ * Giden fatura satırının durumunu güncel veriden yeniden hesaplar.
+ *
+ * Gelen taraftaki `recomputeIncomingRow` ile **aynı** `computeRowState`
+ * fonksiyonunu kullanır; iki kopya kural seti kalmadı.
+ */
+function recomputeOutgoingRow(row: PdfPreviewRow): PdfPreviewRow {
+  const state = computeRowState({
+    direction: 'giden',
+    faturaNo: row.editedFaturaNo || row.fatura_no,
+    faturaTarihi: row.editedTarih || row.fatura_tarihi,
+    toplamTutar: row.editedTutar !== '' ? Number(row.editedTutar) : row.odenecek_tutar,
+    kalemler: row.kalemler,
+    kdvMatrahi: row.kdv_matrahi,
+    kdvTutari: row.kdv_tutari,
+    karsiTarafAdi: row.editedName || row.musteri_adi,
+    karsiTarafVkn: row.editedVkn || row.musteri_vkn,
+    karsiTarafEslesme: row.customerMatchStatus,
+    subeId: row.sube_id,
+    duplicate: row.duplicate,
+    parseFailed: row.parseFailed,
+  })
+  return {
+    ...row,
+    parseStatus: state.parseStatus,
+    importStatus: state.importStatus,
+    rowStatus: state.rowStatus,
+    issues: state.issues,
+    hata: state.issues.length > 0 ? summarizeIssues(state.issues) : null,
+  }
 }
 
 function calcItemsSubtotal(items: PdfInvoiceItem[]): number {
@@ -345,16 +397,34 @@ function PdfEditModal({
     setCustDrop(false)
   }
 
+  const cleanItems = items
+    .filter(k => k.urun_adi.trim())
+    .map(k => ({
+      ...k,
+      miktar: Number(k.miktar) || 1,
+      birim_fiyat: Number(k.birim_fiyat) || 0,
+      satir_toplam: Number(k.satir_toplam) || Math.round((Number(k.miktar) || 1) * (Number(k.birim_fiyat) || 0) * 100) / 100,
+    }))
+  const finalTutar = tutar || (cleanItems.length > 0 ? String(calcItemsSubtotal(cleanItems)) : '')
+
+  // Kalan eksikler kaydetmeden ÖNCE modal içinde gösterilir.
+  const liveState = computeRowState({
+    direction: 'giden',
+    faturaNo,
+    faturaTarihi: tarih,
+    toplamTutar: finalTutar !== '' ? Number(finalTutar) : null,
+    kalemler: cleanItems,
+    kdvMatrahi: row.kdv_matrahi,
+    kdvTutari: row.kdv_tutari,
+    karsiTarafAdi: name,
+    karsiTarafVkn: vkn,
+    karsiTarafEslesme: row.customerMatchStatus,
+    subeId,
+    duplicate: row.duplicate,
+    parseFailed: false,
+  })
+
   function handleSave() {
-    const cleanItems = items
-      .filter(k => k.urun_adi.trim())
-      .map(k => ({
-        ...k,
-        miktar: Number(k.miktar) || 1,
-        birim_fiyat: Number(k.birim_fiyat) || 0,
-        satir_toplam: Number(k.satir_toplam) || Math.round((Number(k.miktar) || 1) * (Number(k.birim_fiyat) || 0) * 100) / 100,
-      }))
-    const finalTutar = tutar || String(calcItemsSubtotal(cleanItems))
     onSave(rowIdx, {
       editedName: name,
       editedVkn: vkn,
@@ -362,9 +432,15 @@ function PdfEditModal({
       editedTarih: tarih,
       editedVade: vade,
       editedTutar: finalTutar,
+      musteri_adi: name,
+      musteri_vkn: vkn,
+      fatura_no: faturaNo,
+      fatura_tarihi: tarih,
+      vade_tarihi: vade || null,
       odenecek_tutar: finalTutar ? Number(finalTutar) : row.odenecek_tutar,
       kalemler: cleanItems,
       sube_id: subeId,
+      subeSource: subeId === row.sube_id ? row.subeSource : 'manual',
       musteri_adresi: adres || null,
       musteri_il: sehir || null,
       musteri_ilce: ilce || null,
@@ -380,6 +456,18 @@ function PdfEditModal({
           <button onClick={onClose} className="text-gray-400 dark:text-gray-500 hover:text-gray-600 text-lg leading-none">×</button>
         </div>
         <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+          {liveState.issues.length > 0 ? (
+            <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-3">
+              <div className="mb-1 text-xs font-semibold text-orange-900">
+                Kalan eksikler ({liveState.issues.filter(i => i.severity === 'blocking').length} engelleyici)
+              </div>
+              <IssueList issues={liveState.issues} />
+            </div>
+          ) : (
+            <div className="rounded-lg border border-green-200 bg-green-50 px-4 py-2 text-xs font-medium text-green-800">
+              Eksik yok — kaydedince satır içe aktarılabilir olacak.
+            </div>
+          )}
 
           {/* Müşteri unvanı + autocomplete */}
           <div ref={custRef} className="relative">
@@ -629,84 +717,73 @@ function PdfFaturaImport() {
       const customersForMatch = (custData ?? []) as CustomerMatchCandidate[]
 
       const preview: PdfPreviewRow[] = invoices.map(inv => {
-        let rowStatus: PdfRowStatus
-        let message = ''
-        let customerMatchCandidates: CustomerMatchCandidate[] = []
-        let selectedCustomerId: string | null = null
-        let forceNewCustomer = false
         const invoiceNo = normNo(inv.fatura_no)
         const itemCount = inv.kalemler?.length ?? 0
-        const isManualWarning = !!inv.hata && /manuel kontrol gerekli/i.test(inv.hata)
-        if (inv.hata && !isManualWarning) {
-          rowStatus = 'hata'
-          message = inv.hata
-        } else if (!inv.fatura_no) {
-          rowStatus = 'hata'
-          message = 'Fatura numarası parse edilemedi, manuel kontrol gerekli'
-        } else if (itemCount === 0) {
-          rowStatus = 'hata'
-          message = 'Kalemler tam parse edilemedi, manuel kontrol gerekli'
-        } else if (existingNos.has(invoiceNo)) {
-          rowStatus = 'duplicate'
-          message = 'Bu fatura sistemde zaten mevcut'
-        } else {
-          const name    = inv.musteri_adi ?? ''
-          const vkn     = normVkn(inv.musteri_vkn)
-          const customerMatch = vkn === KOKLU_VKN
-            ? { status: 'new' as const, candidates: [], message: 'Yeni müşteri oluşturulacak' }
-            : matchCustomerForImport(customersForMatch, {
-                name,
-                taxNo: vkn,
-                address: inv.musteri_adresi,
-              })
-          customerMatchCandidates = customerMatch.candidates
-          if (customerMatch.status === 'matched') {
-            rowStatus = 'eklenecek'
-            selectedCustomerId = customerMatch.customer.id
-          } else if (customerMatch.status === 'suspicious') {
-            rowStatus = 'supheli_eslesme'
-          } else {
-            rowStatus = 'yeni_musteri'
-            forceNewCustomer = true
-          }
-          message = isManualWarning ? inv.hata! : customerMatch.message
-        }
-        // İl bilgisine göre şube otomatik ata — globalSubeId yoksa veya il biliniyorsa
-        const detectedCity = inv.musteri_il ?? inferCityFromAddress(inv.musteri_adresi) ?? null
-        const autoSubeId = detectedCity
-          ? detectBranch(detectedCity, subeler) ?? globalSubeId
-          : globalSubeId
-        inv.musteri_il = detectedCity
+        const duplicate = !!invoiceNo && existingNos.has(invoiceNo)
 
-        // Tarih boşsa hata mesajı ekle ama import'u engelleme
-        let finalHata = rowStatus === 'hata' ? message : (inv.hata ?? null)
-        if (!autoSubeId && rowStatus !== 'duplicate') {
-          rowStatus = 'hata'
-          finalHata = detectedCity
-            ? `${detectedCity} için eşleşen şube bulunamadı. Şube seçiniz.`
-            : 'Şehir/şube tespit edilemedi. Şube seçiniz.'
-        }
-        if (!finalHata && !inv.fatura_tarihi && rowStatus !== 'hata' && rowStatus !== 'duplicate') {
-          finalHata = 'Manuel kontrol gerekli: tarih otomatik çıkarılamadı, lütfen düzenle'
-        }
+        const name = inv.musteri_adi ?? ''
+        const vkn  = normVkn(inv.musteri_vkn)
+        // Köklü'nün kendi VKN'si müşteri olarak okunduysa eşleştirme yapılmaz;
+        // satır yeni müşteri olarak işaretlenip kullanıcıya bırakılır.
+        const customerMatch = vkn === KOKLU_VKN
+          ? { status: 'new' as const, candidates: [] as CustomerMatchCandidate[], message: 'Yeni müşteri oluşturulacak' }
+          : matchCustomerForImport(customersForMatch, { name, taxNo: vkn, address: inv.musteri_adresi })
 
-        return {
+        const customerMatchStatus: PdfPreviewRow['customerMatchStatus'] =
+          customerMatch.status === 'matched' ? 'existing'
+          : customerMatch.status === 'suspicious' ? 'suspicious'
+          : 'new'
+
+        const parseFailed = !inv.fatura_no && !inv.fatura_tarihi && !inv.odenecek_tutar && itemCount === 0
+
+        // Giden faturada şube MÜŞTERİ adresinden çözülür; bu doğru kaynaktır
+        // (faturayı kesen birim müşterinin bağlı olduğu şubedir).
+        const branch = resolveBranch({
+          adres: inv.musteri_adresi ?? null,
+          il: inv.musteri_il ?? null,
+          branches: subeler,
+          globalSubeId,
+        }, 'giden')
+        inv.musteri_il = branch.city ?? inv.musteri_il ?? null
+
+        const base: PdfPreviewRow = {
           ...inv,
-          hata: finalHata,
-          rowStatus,
-          customerMatchMessage: message,
-          customerMatchCandidates,
-          selectedCustomerId,
-          forceNewCustomer,
+          hata: null,
+          rowStatus: 'eklenecek',
+          parseStatus: 'clean',
+          importStatus: 'importable',
+          issues: [],
+          customerMatchStatus,
+          duplicate,
+          parseFailed,
+          customerMatchMessage: customerMatch.message,
+          customerMatchCandidates: customerMatch.candidates,
+          selectedCustomerId: customerMatch.status === 'matched' ? customerMatch.customer.id : null,
+          forceNewCustomer: customerMatch.status === 'new',
           editedName: inv.musteri_adi ?? '',
           editedVkn: inv.musteri_vkn ?? '',
           editedFaturaNo: inv.fatura_no ?? '',
           editedTarih: inv.fatura_tarihi ?? '',
           editedVade: inv.vade_tarihi ?? '',
           editedTutar: inv.odenecek_tutar != null ? String(inv.odenecek_tutar) : '',
-          sube_id: autoSubeId,
+          sube_id: branch.subeId,
+          subeSource: branch.source,
           expanded: false,
         }
+
+        const row = recomputeOutgoingRow(base)
+        debugImport('[satis row-state]', {
+          invoice_no: inv.fatura_no ?? null,
+          customer_match_status: customerMatchStatus,
+          duplicate,
+          row_status: row.rowStatus,
+          import_status: row.importStatus,
+          issue_codes: row.issues.map(issue => issue.code),
+          branch_source: branch.source,
+          customer_name_masked: maskName(name),
+          customer_tax_masked: maskTaxNo(inv.musteri_vkn),
+        })
+        return row
       })
 
       setPreviewRows(preview)
@@ -719,16 +796,14 @@ function PdfFaturaImport() {
   }
 
   async function handleImport() {
-    if (previewRows.some(r => r.rowStatus === 'supheli_eslesme')) {
-      setError('Şüpheli müşteri eşleşmeleri var. Lütfen her satır için yeni müşteri veya mevcut müşteri seçimi yapın.')
-      setStep('preview')
-      return
-    }
     setStep('importing')
     setError('')
     try {
+      // Yalnız `importStatus === 'importable'` satırlar gönderilir. Şüpheli
+      // müşteri eşleşmesi artık satır bazlı blocking bir issue; eskiden tüm
+      // import'u tek bir uyarıyla durduruyordu.
       const rowsToSend = previewRows
-        .filter(r => r.rowStatus === 'eklenecek' || r.rowStatus === 'yeni_musteri')
+        .filter(r => r.importStatus === 'importable')
         .map(r => ({
           filename:       r.filename,
           fatura_no:      r.editedFaturaNo.trim() || (r.fatura_no ?? ''),
@@ -747,8 +822,14 @@ function PdfFaturaImport() {
           banka_bilgileri: r.banka_bilgileri ?? [],
           sube_id:        r.sube_id ?? null,
           customer_id:     r.selectedCustomerId ?? null,
-          force_new_customer: r.forceNewCustomer || r.rowStatus === 'yeni_musteri',
+          force_new_customer: r.forceNewCustomer === true,
         }))
+
+      if (rowsToSend.length === 0) {
+        setError('İçe aktarılabilir satır yok. Eksikleri giderin.')
+        setStep('preview')
+        return
+      }
 
       const res = await fetch('/api/pdf-fatura-save', {
         method: 'POST',
@@ -771,7 +852,7 @@ function PdfFaturaImport() {
         failedKeys.has(`${row.filename}\u0000${row.editedFaturaNo.trim() || (row.fatura_no ?? '')}`)
       ))
 
-      const dupCount = previewRows.filter(r => r.rowStatus === 'duplicate' || r.rowStatus === 'hata').length
+      const dupCount = previewRows.length - rowsToSend.length
       setImportResult({ ...data, atilandi: (data.atilandi ?? 0) + dupCount })
       setStep('done')
     } catch (e: unknown) {
@@ -779,6 +860,14 @@ function PdfFaturaImport() {
       setError(msg)
       setStep('preview')
     }
+  }
+
+  /**
+   * **Tek mutasyon kapısı** (giden taraf). Gelen taraftaki `updateRows` ile
+   * aynı sözleşme: değiştir, sonra `computeRowState` ile yeniden hesapla.
+   */
+  function updateRows(mutate: (row: PdfPreviewRow, index: number) => PdfPreviewRow) {
+    setPreviewRows(prev => prev.map((row, index) => recomputeOutgoingRow(mutate(row, index))))
   }
 
   function toggleExpand(idx: number) {
@@ -798,75 +887,68 @@ function PdfFaturaImport() {
 
   function applyGlobalSube(subeId: string | null) {
     setGlobalSubeId(subeId)
-    setPreviewRows(prev => prev.map(r => ({ ...r, sube_id: subeId })))
+    // Eskiden yalnız `sube_id` yazılıyor, durum hiç güncellenmiyordu: şube
+    // seçilse bile "Şube seçiniz" hatası satırda kalıyordu.
+    updateRows(row => row.duplicate
+      ? row
+      : { ...row, sube_id: subeId, subeSource: subeId ? 'global' : 'none' })
+  }
+
+  function setRowSube(idx: number, subeId: string | null) {
+    updateRows((row, index) => index === idx
+      ? { ...row, sube_id: subeId, subeSource: subeId ? 'manual' : 'none' }
+      : row)
   }
 
   function chooseExistingCustomer(idx: number, customer: CustomerMatchCandidate) {
-    setPreviewRows(prev => prev.map((row, i) => i === idx ? {
+    updateRows((row, i) => i === idx ? {
       ...row,
-      rowStatus: 'eklenecek',
+      customerMatchStatus: 'existing',
       selectedCustomerId: customer.id,
       forceNewCustomer: false,
       customerMatchMessage: `Mevcut müşteri seçildi: ${customer.full_name ?? 'İsimsiz müşteri'}`,
-      hata: null,
-    } : row))
+    } : row)
   }
 
   function chooseNewCustomer(idx: number) {
-    setPreviewRows(prev => prev.map((row, i) => i === idx ? {
+    updateRows((row, i) => i === idx ? {
       ...row,
-      rowStatus: 'yeni_musteri',
+      customerMatchStatus: 'new',
       selectedCustomerId: null,
       forceNewCustomer: true,
       customerMatchMessage: 'Yeni müşteri olarak eklenecek',
-      hata: null,
-    } : row))
+    } : row)
   }
 
   function saveEdit(idx: number, updated: Partial<PdfPreviewRow>) {
-    setPreviewRows(prev => prev.map((r, i) => {
+    updateRows((r, i) => {
       if (i !== idx) return r
-      const merged = { ...r, ...updated }
-      // Müşteri eşleştirme güncelle
-      if (merged.rowStatus !== 'duplicate') {
-        const vkn  = normVkn(merged.editedVkn)
-        const name = merged.editedName.trim()
-        const hasRequired = !!name && !!merged.editedFaturaNo.trim() && !!merged.editedTutar && (merged.kalemler?.length ?? 0) > 0
-        const customerMatch = matchCustomerForImport(customers, {
-          name,
-          taxNo: vkn,
-          address: merged.musteri_adresi,
-        })
-        if (!hasRequired) {
-          merged.rowStatus = 'hata'
-          merged.hata = 'Eksik veri var, manuel kontrol gerekli'
-          merged.selectedCustomerId = null
-          merged.forceNewCustomer = false
-        } else if (customerMatch.status === 'matched') {
-          merged.rowStatus = 'eklenecek'
-          merged.hata = null
-          merged.customerMatchMessage = customerMatch.message
-          merged.customerMatchCandidates = customerMatch.candidates
-          merged.selectedCustomerId = customerMatch.customer.id
-          merged.forceNewCustomer = false
-        } else if (customerMatch.status === 'suspicious') {
-          merged.rowStatus = 'supheli_eslesme'
-          merged.hata = null
-          merged.customerMatchMessage = customerMatch.message
-          merged.customerMatchCandidates = customerMatch.candidates
-          merged.selectedCustomerId = null
-          merged.forceNewCustomer = false
-        } else {
-          merged.rowStatus = 'yeni_musteri'
-          merged.hata = null
-          merged.customerMatchMessage = customerMatch.message
-          merged.customerMatchCandidates = []
-          merged.selectedCustomerId = null
-          merged.forceNewCustomer = true
-        }
+      const merged = { ...r, ...updated, parseFailed: false }
+      if (merged.duplicate) return merged
+      // Müşteri eşleştirmesini yeni ad/VKN ile tazele; durum hesaplaması
+      // `recomputeOutgoingRow` tarafından yapılır.
+      const customerMatch = matchCustomerForImport(customers, {
+        name: merged.editedName.trim(),
+        taxNo: normVkn(merged.editedVkn),
+        address: merged.musteri_adresi,
+      })
+      merged.customerMatchMessage = customerMatch.message
+      merged.customerMatchCandidates = customerMatch.candidates
+      if (customerMatch.status === 'matched') {
+        merged.customerMatchStatus = 'existing'
+        merged.selectedCustomerId = customerMatch.customer.id
+        merged.forceNewCustomer = false
+      } else if (customerMatch.status === 'suspicious') {
+        merged.customerMatchStatus = 'suspicious'
+        merged.selectedCustomerId = null
+        merged.forceNewCustomer = false
+      } else {
+        merged.customerMatchStatus = 'new'
+        merged.selectedCustomerId = null
+        merged.forceNewCustomer = true
       }
       return merged
-    }))
+    })
   }
 
   // ── Adım 1: Upload ────────────────────────────────────────────
@@ -918,13 +1000,17 @@ function PdfFaturaImport() {
 
   // ── Adım 2: Önizleme ──────────────────────────────────────────
   if (step === 'preview') {
-    const eklenecek   = previewRows.filter(r => r.rowStatus === 'eklenecek').length
-    const yeniMusteri = previewRows.filter(r => r.rowStatus === 'yeni_musteri').length
-    const supheli     = previewRows.filter(r => r.rowStatus === 'supheli_eslesme').length
-    const duplicate   = previewRows.filter(r => r.rowStatus === 'duplicate').length
-    const hatali      = previewRows.filter(r => r.rowStatus === 'hata').length
+    // Sayaçlar tek kaynaktan (`rowStatus`) türetilir; bir satır iki karta birden sayılmaz.
+    const countBy = (status: PdfRowStatus) => previewRows.filter(r => r.rowStatus === status).length
+    const eklenecek   = countBy('eklenecek')
+    const yeniMusteri = countBy('yeni_musteri')
+    const supheli     = countBy('supheli_eslesme')
+    const duplicate   = countBy('duplicate')
+    const eksikBilgi  = countBy('eksik_bilgi')
+    const hatali      = countBy('hata')
+    const importableCount = previewRows.filter(r => r.importStatus === 'importable').length
     const toplamTutar = previewRows
-      .filter(r => r.rowStatus === 'eklenecek' || r.rowStatus === 'yeni_musteri')
+      .filter(r => r.importStatus === 'importable')
       .reduce((s, r) => s + (r.editedTutar ? parseFloat(r.editedTutar) : (r.odenecek_tutar ?? 0)), 0)
 
     const erzincanSube = subeler.find(s => s.ad === 'Erzincan Merkez')
@@ -942,15 +1028,15 @@ function PdfFaturaImport() {
           </div>
           <button
             onClick={handleImport}
-            disabled={eklenecek + yeniMusteri === 0}
+            disabled={importableCount === 0}
             className="bg-[#C8102E] text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-[#a50d26] disabled:opacity-40"
           >
-            Tümünü İçe Aktar
+            İçe Aktar ({importableCount})
           </button>
         </div>
 
         {/* Özet */}
-        <div className="grid grid-cols-6 gap-3">
+        <div className="grid grid-cols-7 gap-3">
           <div className="bg-green-50 border border-green-200 rounded-lg p-3">
             <div className="text-xs text-green-600 font-medium">Müşteri Mevcut</div>
             <div className="text-2xl font-bold text-green-700">{eklenecek}</div>
@@ -971,10 +1057,15 @@ function PdfFaturaImport() {
             <div className="text-2xl font-bold text-gray-500 dark:text-gray-400">{duplicate}</div>
             <div className="text-xs text-gray-400 dark:text-gray-500">atlanacak</div>
           </div>
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3">
+            <div className="text-xs text-amber-700 font-medium">Eksik Bilgi</div>
+            <div className="text-2xl font-bold text-amber-700">{eksikBilgi}</div>
+            <div className="text-xs text-amber-600">tamamlanmalı</div>
+          </div>
           <div className="bg-red-50 border border-red-200 rounded-lg p-3">
             <div className="text-xs text-red-600 font-medium">Parse Hatası</div>
             <div className="text-2xl font-bold text-red-600">{hatali}</div>
-            <div className="text-xs text-red-500">manuel kontrol</div>
+            <div className="text-xs text-red-500">okunamadı</div>
           </div>
           <div className="bg-white dark:bg-gray-800 border rounded-lg p-3">
             <div className="text-xs text-gray-500 dark:text-gray-400 font-medium">Eklenecek Tutar</div>
@@ -1046,26 +1137,32 @@ function PdfFaturaImport() {
               {previewRows.map((row, idx) => {
                 const isDup  = row.rowStatus === 'duplicate'
                 const isYeni = row.rowStatus === 'yeni_musteri'
-                const isSupheli = row.rowStatus === 'supheli_eslesme'
+                const isSupheli = row.issues.some(i => i.code === 'AMBIGUOUS_CUSTOMER_MATCH')
                 const isHata = row.rowStatus === 'hata'
+                const isEksik = row.rowStatus === 'eksik_bilgi'
+                // Duplicate dışındaki her satırda düzeltme kontrolleri açıktır.
+                const editable = !isDup
 
                 const rowBg = isDup  ? 'bg-gray-50 dark:bg-gray-700 opacity-60'
-                  : isYeni ? 'bg-yellow-50'
-                  : isSupheli ? 'bg-orange-50'
                   : isHata ? 'bg-red-50'
+                  : isSupheli ? 'bg-orange-50'
+                  : isEksik ? 'bg-amber-50'
+                  : isYeni ? 'bg-yellow-50'
                   : 'bg-white dark:bg-gray-800'
 
                 const badge = isDup
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-gray-200 text-gray-600 dark:text-gray-300">Duplicate</span>
-                  : isYeni
-                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800 border border-yellow-200">Yeni Müşteri</span>
-                  : isSupheli
-                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-800 border border-orange-200">Şüpheli Eşleşme</span>
                   : isHata
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 border border-red-200">Parse Hatası</span>
+                  : isSupheli
+                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-800 border border-orange-200">Şüpheli Eşleşme</span>
+                  : isEksik
+                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800 border border-amber-200">Eksik Bilgi</span>
+                  : isYeni
+                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800 border border-yellow-200">Yeni Müşteri</span>
                   : <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 border border-green-200">Eklenecek</span>
 
-                const subeAdi = row.sube_id ? (subeler.find(s => s.id === row.sube_id)?.ad ?? '?') : <span className="text-gray-300">—</span>
+                const subeAutoLabel = row.sube_id ? branchSourceLabel(row.subeSource) : null
 
                 return (
                   <React.Fragment key={idx}>
@@ -1078,7 +1175,7 @@ function PdfFaturaImport() {
                         {(row.editedVkn || row.musteri_vkn) && (
                           <div className="text-xs text-gray-400 dark:text-gray-500 font-mono">{row.editedVkn || row.musteri_vkn}</div>
                         )}
-                        {row.customerMatchMessage && !isDup && !isHata && (
+                        {row.customerMatchMessage && !isDup && (
                           <div className={`text-xs mt-0.5 ${isSupheli ? 'text-orange-700' : isYeni ? 'text-yellow-700' : 'text-green-700'}`}>
                             {row.customerMatchMessage}
                           </div>
@@ -1103,8 +1200,8 @@ function PdfFaturaImport() {
                             ))}
                           </div>
                         )}
-                        {isDup && <div className="text-xs text-gray-500 mt-0.5">Bu fatura sistemde zaten mevcut</div>}
-                        {isHata && row.hata && <div className="text-xs text-red-600 mt-0.5">{row.hata}</div>}
+                        {/* Tüm eksikler birlikte listelenir; biri diğerini EZMEZ. */}
+                        <IssueList issues={row.issues} compact />
                       </td>
                       <td className="px-4 py-2.5 font-mono text-xs text-gray-700 dark:text-gray-300">
                         {row.editedFaturaNo || row.fatura_no || <span className="text-gray-400 dark:text-gray-500">—</span>}
@@ -1115,16 +1212,34 @@ function PdfFaturaImport() {
                           <div className="text-gray-400 dark:text-gray-500">vade: {row.editedVade || row.vade_tarihi}</div>
                         )}
                       </td>
-                      <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-300">{subeAdi}</td>
+                      <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-300">
+                        {editable ? (
+                          <>
+                            <select
+                              value={row.sube_id ?? ''}
+                              onChange={e => setRowSube(idx, e.target.value || null)}
+                              className="w-full min-w-0 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-[#C8102E] bg-white dark:bg-gray-800"
+                            >
+                              <option value="">— Şube seçin</option>
+                              {subeler.map(s => <option key={s.id} value={s.id}>{s.ad}</option>)}
+                            </select>
+                            {subeAutoLabel && (
+                              <div className="mt-1 truncate text-[11px] text-blue-700" title={subeAutoLabel}>{subeAutoLabel}</div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-gray-300">—</span>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-300">{row.musteri_il || '—'}</td>
                       <td className="px-4 py-2.5 text-right text-gray-600 dark:text-gray-300">
-                        {isHata ? <span className="text-red-500 text-xs">{row.hata?.slice(0, 40)}</span> : (row.kalemler?.length ?? 0)}
+                        {row.kalemler?.length ?? 0}
                       </td>
                       <td className={`px-4 py-2.5 text-right font-semibold ${isDup ? 'text-gray-400 dark:text-gray-500' : 'text-gray-900 dark:text-gray-100'}`}>
                         {row.editedTutar ? fmtAmt(parseFloat(row.editedTutar)) : fmtAmt(row.odenecek_tutar)}
                       </td>
                       <td className="px-2 py-2.5 text-center">
-                        {!isHata && (row.kalemler?.length ?? 0) > 0 && (
+                        {(row.kalemler?.length ?? 0) > 0 && (
                           <button
                             onClick={() => toggleExpand(idx)}
                             className="text-gray-400 dark:text-gray-500 hover:text-gray-600 text-xs"
@@ -1424,6 +1539,15 @@ type GelenParsedInvoice = {
   satici_vkn: string | null
   tedarikci_adres?: string | null
   tedarikci_il?: string | null
+  /**
+   * Gelen faturada **alıcı Köklü'dür**: bu alanlar bizim adresimizi taşır ve
+   * şube çözümlemesinin birincil kaynağıdır. Tedarikçinin ili şube tespitinde
+   * kullanılmaz.
+   */
+  musteri_adi?: string | null
+  musteri_vkn?: string | null
+  musteri_adresi?: string | null
+  musteri_il?: string | null
   kdv_matrahi: number | null
   kdv_tutari: number | null
   odenecek_tutar: number | null
@@ -1434,12 +1558,12 @@ type GelenParsedInvoice = {
   hata?: string | null
 }
 
-type GelenPdfRowStatus = 'eklenecek' | 'yeni_tedarikci' | 'duplicate' | 'manuel_kategori' | 'hata'
+type GelenPdfRowStatus = PreviewRowStatus
 type GelenSupplierMatchStatus = 'existing' | 'new' | 'suspicious'
 type GelenDuplicateStatus = 'duplicate' | 'not_duplicate'
-type GelenParseStatus = 'clean' | 'manual_review' | 'critical_error'
-type GelenImportStatus = 'importable' | 'blocked' | 'skipped_duplicate'
-type GelenPrimaryPreviewStatus = 'duplicate' | 'parse_error' | 'manual_review' | 'existing_supplier' | 'new_supplier'
+type GelenParseStatus = PreviewParseStatus
+type GelenImportStatus = PreviewImportStatus
+type GelenPrimaryPreviewStatus = 'duplicate' | 'parse_error' | 'eksik_bilgi' | 'manual_review' | 'existing_supplier' | 'new_supplier'
 type GelenPreviewFilter = GelenPrimaryPreviewStatus | null
 
 type GelenSupplierForMatch = {
@@ -1482,8 +1606,14 @@ type GelenPdfPreviewRow = GelenParsedInvoice & {
   duplicateStatus: GelenDuplicateStatus
   parseStatus: GelenParseStatus
   importStatus: GelenImportStatus
+  /** `computeRowState` çıktısı — satırda gösterilen tüm eksiklerin kaynağı. */
+  issues: Issue[]
   duplicateMatchedBy: string
   categorySuggestion: string | null
+  /** Kategori AI/öneri ile gerçekten belirlendi mi, yoksa varsayılan mı? */
+  kategoriKesin: boolean
+  /** Parse hattı bu dosyadan kullanılabilir hiçbir alan çıkaramadı. */
+  parseFailed: boolean
   editedName: string
   editedVkn: string
   editedFaturaNo: string
@@ -1492,7 +1622,44 @@ type GelenPdfPreviewRow = GelenParsedInvoice & {
   editedTutar: string
   editedKategori: string
   sube_id: string | null
+  /** Şubenin nasıl atandığı; "otomatik" etiketi bundan türetilir. */
+  subeSource: BranchSource
   expanded: boolean
+}
+
+/**
+ * Satır durumunu **güncel veriden** yeniden hesaplar.
+ *
+ * Her kullanıcı eylemi (şube, kategori, toplu atama, Düzenle modalı) bu
+ * fonksiyondan geçer. "critical_error ise dokunma" türü erken dönüş YOKTUR —
+ * eksikler giderildiğinde satır kendiliğinden `importable` olur.
+ */
+function recomputeIncomingRow(row: GelenPdfPreviewRow): GelenPdfPreviewRow {
+  const state = computeRowState({
+    direction: 'gelen',
+    faturaNo: row.editedFaturaNo || row.fatura_no,
+    faturaTarihi: row.editedTarih || row.fatura_tarihi,
+    toplamTutar: row.editedTutar !== '' ? Number(row.editedTutar) : row.odenecek_tutar,
+    kalemler: row.kalemler,
+    kdvMatrahi: row.kdv_matrahi,
+    kdvTutari: row.kdv_tutari,
+    karsiTarafAdi: row.editedName || row.satici_adi,
+    karsiTarafVkn: row.editedVkn || row.satici_vkn,
+    karsiTarafEslesme: row.supplierMatchStatus,
+    subeId: row.sube_id,
+    kategori: row.editedKategori,
+    kategoriKesin: row.kategoriKesin,
+    duplicate: row.duplicateStatus === 'duplicate',
+    parseFailed: row.parseFailed,
+  })
+  return {
+    ...row,
+    parseStatus: state.parseStatus,
+    importStatus: state.importStatus,
+    rowStatus: state.rowStatus,
+    issues: state.issues,
+    hata: state.issues.length > 0 ? summarizeIssues(state.issues) : null,
+  }
 }
 
 type GelenPdfStep = 'upload' | 'parsing' | 'preview' | 'importing' | 'done'
@@ -1523,33 +1690,73 @@ type ExistingIncomingInvoice = {
   total_amount: number | null
 }
 
+/**
+ * Satırın tek rozeti. `rowStatus` zaten `computeRowState`'ten geldiği için burada
+ * yalnız gösterim eşlemesi yapılır — ikinci bir durum kaynağı oluşmaz.
+ */
 function getPrimaryPreviewStatus(row: GelenPdfPreviewRow): GelenPrimaryPreviewStatus {
-  if (row.duplicateStatus === 'duplicate') return 'duplicate'
-  if (row.parseStatus === 'critical_error') return 'parse_error'
-  if (row.parseStatus === 'manual_review') return 'manual_review'
-  if (row.supplierMatchStatus === 'existing') return 'existing_supplier'
-  return 'new_supplier'
+  switch (row.rowStatus) {
+    case 'duplicate':      return 'duplicate'
+    case 'hata':           return 'parse_error'
+    case 'eksik_bilgi':    return 'eksik_bilgi'
+    case 'manuel_kategori': return 'manual_review'
+    case 'yeni_tedarikci': return 'new_supplier'
+    default:               return 'existing_supplier'
+  }
 }
 
+/**
+ * Kategori atar ve durumu yeniden hesaplar.
+ *
+ * Eskiden bu fonksiyon `parseStatus === 'critical_error'` ise erken dönüyordu;
+ * satırın kalıcı olarak kilitlenmesinin sebebi buydu. Artık erken dönüş yok.
+ */
 function applyIncomingCategory(row: GelenPdfPreviewRow, category: string): GelenPdfPreviewRow {
-  if (row.duplicateStatus === 'duplicate' || row.parseStatus === 'critical_error') {
-    return { ...row, editedKategori: category }
+  const kategoriKesin = category !== DEFAULT_GIDER_KATEGORI || row.categorySuggestion === category
+  return recomputeIncomingRow({ ...row, editedKategori: category, kategoriKesin })
+}
+
+/**
+ * Satırın eksiklerini listeler.
+ *
+ * Tek bir mesaj alanı yerine liste kullanılır: şube eksikliği tarih/kalem
+ * hatasının üzerine YAZILMAZ, ikisi birlikte görünür.
+ */
+function IssueList({ issues, compact = false }: { issues: Issue[]; compact?: boolean }) {
+  if (issues.length === 0) return null
+  const blocking = issues.filter(i => i.severity === 'blocking')
+  const warnings = issues.filter(i => i.severity === 'warning')
+  const tooltip = issues.map(i => `• ${i.message}`).join('\n')
+
+  if (compact) {
+    return (
+      <div className="mt-0.5 space-y-0.5" title={tooltip}>
+        {blocking.slice(0, 2).map((issue, i) => (
+          <div key={`b${i}`} className="break-words text-xs leading-snug text-red-600">{issue.message}</div>
+        ))}
+        {blocking.length > 2 && (
+          <div className="text-xs leading-snug text-red-500">+{blocking.length - 2} eksik daha</div>
+        )}
+        {blocking.length === 0 && warnings.slice(0, 1).map((issue, i) => (
+          <div key={`w${i}`} className="break-words text-xs leading-snug text-orange-600">{issue.message}</div>
+        ))}
+      </div>
+    )
   }
-  const categoryResolved = category !== DEFAULT_GIDER_KATEGORI || row.categorySuggestion === category
-  const parseStatus: GelenParseStatus = categoryResolved ? 'clean' : 'manual_review'
-  const rowStatus: GelenPdfRowStatus = parseStatus === 'manual_review'
-    ? 'manuel_kategori'
-    : row.supplierMatchStatus === 'new'
-      ? 'yeni_tedarikci'
-      : 'eklenecek'
-  return {
-    ...row,
-    editedKategori: category,
-    parseStatus,
-    importStatus: 'importable',
-    rowStatus,
-    hata: parseStatus === 'clean' ? null : row.hata,
-  }
+
+  return (
+    <ul className="space-y-1">
+      {issues.map((issue, i) => (
+        <li
+          key={i}
+          className={`text-xs leading-snug ${issue.severity === 'blocking' ? 'text-red-700' : 'text-orange-700'}`}
+        >
+          <span className="font-semibold">{issue.severity === 'blocking' ? 'Eksik' : 'Uyarı'}:</span>{' '}
+          {issue.message}
+        </li>
+      ))}
+    </ul>
+  )
 }
 
 function GelenPdfEditModal({
@@ -1576,16 +1783,37 @@ function GelenPdfEditModal({
   const [adres, setAdres] = useState(row.tedarikci_adres ?? '')
   const [items, setItems] = useState<GelenPdfItem[]>(row.kalemler?.length ? row.kalemler : [makeEmptyItem(1)])
 
+  const cleanItems = items
+    .filter(k => k.urun_adi.trim())
+    .map(k => ({
+      ...k,
+      miktar: Number(k.miktar) || 1,
+      birim_fiyat: Number(k.birim_fiyat) || 0,
+      satir_toplam: Number(k.satir_toplam) || Math.round((Number(k.miktar) || 1) * (Number(k.birim_fiyat) || 0) * 100) / 100,
+    }))
+  const finalTutar = tutar || (cleanItems.length > 0 ? String(calcItemsSubtotal(cleanItems)) : '')
+
+  // Modal, kaydetmeden ÖNCE kalan eksikleri gösterir; kullanıcı neyi düzelteceğini
+  // kapatmadan görür.
+  const liveState = computeRowState({
+    direction: 'gelen',
+    faturaNo,
+    faturaTarihi: tarih,
+    toplamTutar: finalTutar !== '' ? Number(finalTutar) : null,
+    kalemler: cleanItems,
+    kdvMatrahi: row.kdv_matrahi,
+    kdvTutari: row.kdv_tutari,
+    karsiTarafAdi: name,
+    karsiTarafVkn: vkn,
+    karsiTarafEslesme: row.supplierMatchStatus,
+    subeId,
+    kategori,
+    kategoriKesin: kategori !== DEFAULT_GIDER_KATEGORI || row.categorySuggestion === kategori,
+    duplicate: row.duplicateStatus === 'duplicate',
+    parseFailed: false,
+  })
+
   function handleSave() {
-    const cleanItems = items
-      .filter(k => k.urun_adi.trim())
-      .map(k => ({
-        ...k,
-        miktar: Number(k.miktar) || 1,
-        birim_fiyat: Number(k.birim_fiyat) || 0,
-        satir_toplam: Number(k.satir_toplam) || Math.round((Number(k.miktar) || 1) * (Number(k.birim_fiyat) || 0) * 100) / 100,
-      }))
-    const finalTutar = tutar || String(calcItemsSubtotal(cleanItems))
     onSave(rowIdx, {
       editedName: name,
       editedVkn: vkn,
@@ -1594,6 +1822,7 @@ function GelenPdfEditModal({
       editedVade: vade,
       editedTutar: finalTutar,
       editedKategori: kategori,
+      kategoriKesin: kategori !== DEFAULT_GIDER_KATEGORI || row.categorySuggestion === kategori,
       satici_adi: name,
       satici_vkn: vkn,
       fatura_no: faturaNo,
@@ -1602,7 +1831,10 @@ function GelenPdfEditModal({
       odenecek_tutar: finalTutar ? Number(finalTutar) : row.odenecek_tutar,
       kalemler: cleanItems,
       sube_id: subeId,
+      subeSource: subeId === row.sube_id ? row.subeSource : 'manual',
       tedarikci_adres: adres || null,
+      // Kullanıcı elle düzelttiyse satır artık "okunamadı" değildir.
+      parseFailed: false,
     })
     onClose()
   }
@@ -1615,6 +1847,18 @@ function GelenPdfEditModal({
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg leading-none">×</button>
         </div>
         <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+          {liveState.issues.length > 0 ? (
+            <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-3">
+              <div className="mb-1 text-xs font-semibold text-orange-900">
+                Kalan eksikler ({liveState.issues.filter(i => i.severity === 'blocking').length} engelleyici)
+              </div>
+              <IssueList issues={liveState.issues} />
+            </div>
+          ) : (
+            <div className="rounded-lg border border-green-200 bg-green-50 px-4 py-2 text-xs font-medium text-green-800">
+              Eksik yok — kaydedince satır içe aktarılabilir olacak.
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <input value={name} onChange={e => setName(e.target.value)} placeholder="Tedarikçi adı" className="border rounded-lg px-3 py-2 text-sm" />
             <input value={vkn} onChange={e => setVkn(e.target.value)} placeholder="VKN/TCKN" className="border rounded-lg px-3 py-2 text-sm" />
@@ -1695,6 +1939,7 @@ function GelenPdfFaturaImport() {
   const [parseProgress, setParseProgress] = useState('')
   const [parsedCount, setParsedCount] = useState(0)
   const [totalPdfCount, setTotalPdfCount] = useState(0)
+  const [skippedFiles, setSkippedFiles] = useState<Array<{ name: string; reason: string }>>([])
 
   useEffect(() => {
     async function loadBranches() {
@@ -1751,6 +1996,8 @@ function GelenPdfFaturaImport() {
 
     try {
       let allInvoices: GelenParsedInvoice[] = []
+      // Parse edilemeyen dosyalar; önizlemede açıkça gösterilir.
+      const skippedFiles: Array<{ name: string; reason: string }> = []
 
       if (lowerName.endsWith('.zip')) {
         // Client-side ZIP extraction — Vercel body limitini aşmaz
@@ -1777,18 +2024,25 @@ function GelenPdfFaturaImport() {
             try {
               const res = await fetch('/api/gelen-pdf-parse', { method: 'POST', body: fd })
               if (!res.ok) {
-                console.error(`[gelen parse] ${pdf.name} hatası: ${res.status}`)
-                return null
+                return { name: pdf.name, invoices: null, reason: `Sunucu hatası: ${res.status}` }
               }
               const result = await res.json()
-              return result.invoices as GelenParsedInvoice[] | null
+              return { name: pdf.name, invoices: result.invoices as GelenParsedInvoice[] | null, reason: null }
             } catch (err) {
-              console.error(`[gelen parse] ${pdf.name} fetch hatası:`, err)
-              return null
+              return {
+                name: pdf.name,
+                invoices: null,
+                reason: err instanceof Error ? err.message : 'Bağlantı hatası',
+              }
             }
           }))
           for (const result of batchResults) {
-            if (result) allInvoices.push(...result)
+            if (result.invoices && result.invoices.length > 0) {
+              allInvoices.push(...result.invoices)
+            } else {
+              // Hiç parse edilemeyen dosya SESSİZCE DÜŞMEZ; kullanıcıya listelenir.
+              skippedFiles.push({ name: result.name, reason: result.reason ?? 'Fatura çıkarılamadı' })
+            }
           }
           const processed = Math.min(i + BATCH_SIZE, pdfEntries.length)
           setParsedCount(processed)
@@ -1813,7 +2067,12 @@ function GelenPdfFaturaImport() {
         allInvoices = data.invoices ?? []
       }
 
-      if (allInvoices.length === 0) throw new Error('Geçerli fatura bulunamadı.')
+      if (allInvoices.length === 0) {
+        const detay = skippedFiles.length > 0
+          ? ` Okunamayan dosyalar: ${skippedFiles.map(f => `${f.name} (${f.reason})`).join(', ')}`
+          : ''
+        throw new Error(`Geçerli fatura bulunamadı.${detay}`)
+      }
 
       setParseProgress('Tedarikçi bilgileri eşleştiriliyor...')
       // Mevcut alis fatura no ve tedarikçi bilgileri
@@ -1832,28 +2091,17 @@ function GelenPdfFaturaImport() {
       const suppliersForMatch = supplierSource.suppliers
 
       const preview: GelenPdfPreviewRow[] = allInvoices.map(inv => {
-        let rowStatus: GelenPdfRowStatus
-        let message = ''
         const invoiceNo = normalizeInvoiceNo(inv.fatura_no)
         const itemCount = inv.kalemler?.length ?? 0
-        const isManualWarning = !!inv.hata && /manuel kontrol gerekli/i.test(inv.hata)
-        const ownCompanySupplier = isOwnCompanySupplierName(inv.satici_adi)
-        const name = ownCompanySupplier ? '' : inv.satici_adi ?? ''
+        const name = inv.satici_adi ?? ''
         const taxNo = normalizeSupplierTaxNo(inv.satici_vkn)
         const normalizedName = normalizeSupplierName(name)
-        const hasHeaderForManualReview = !!name.trim() && !!inv.fatura_no && !!inv.fatura_tarihi && (inv.odenecek_tutar ?? 0) > 0
         const supplierMatch = matchExistingSupplier(suppliersForMatch, { name, taxNo })
-        const dbMatches = taxNo.length >= 10
-          ? suppliersForMatch.filter(s => normalizeSupplierTaxNo(s.taxNo) === taxNo)
-          : normalizedName
-            ? suppliersForMatch.filter(s => normalizeSupplierName(s.name) === normalizedName)
-            : []
         const matchedBy = supplierMatch.method === 'tax'
           ? 'tax_number'
           : supplierMatch.method === 'normalized_name' || supplierMatch.method === 'similar_name'
             ? 'normalized_name'
             : 'none'
-        const finalStatus = supplierMatch.method === 'none' ? 'new' : 'existing'
         const matchedSupplier = supplierMatch.supplier
         const matchedSource = matchedSupplier
           ? (matchedSupplier.source === 'manual' ? supplierSource.sources.manualSuppliers : supplierSource.sources.invoices)
@@ -1891,35 +2139,6 @@ function GelenPdfFaturaImport() {
             : normalizedNameMatches.length > 0
               ? 'normalized_supplier_name+invoice_no'
               : 'none'
-        console.log('[incoming supplier match]', {
-          row_invoice_no: inv.fatura_no ?? null,
-          raw_supplier_name: inv.satici_adi ?? null,
-          raw_tax_number: inv.satici_vkn ?? null,
-          normalized_supplier_name: normalizedName || null,
-          normalized_tax_number: taxNo || null,
-          supplier_table: matchedSource?.table ?? 'invoices,tedarikciler',
-          supplier_name_column: matchedSource?.nameColumn ?? 'supplier_name,firma_adi',
-          supplier_tax_column: matchedSource?.taxColumn ?? 'supplier_tax_no,vergi_no',
-          supplier_query: matchedSource?.query ?? `${supplierSource.sources.invoices.query} + ${supplierSource.sources.manualSuppliers.query}`,
-          db_match_count: dbMatches.length,
-          db_match_count_by_source: {
-            invoices: dbMatches.filter(s => s.source === 'invoice').length,
-            tedarikciler: dbMatches.filter(s => s.source === 'manual').length,
-          },
-          matched_suppliers: dbMatches.map(s => ({
-            id: s.id,
-            name: s.name,
-            tax_number: s.taxNo,
-            table: s.table,
-          })),
-          matched_supplier_id: matchedSupplier?.id ?? null,
-          matched_supplier_name: matchedSupplier?.name ?? null,
-          matched_supplier_tax_number: matchedSupplier?.taxNo ?? null,
-          matched_by: matchedBy,
-          final_status: finalStatus,
-          final_supplier_id: matchedSupplier?.id ?? null,
-          supplier_source: matchedSupplier?.source ?? null,
-        })
         const supplierMatchMessage = supplierMatch.method === 'tax'
           ? 'Tedarikçi VKN/TCKN ile eşleşti'
           : supplierMatch.method === 'normalized_name'
@@ -1935,110 +2154,44 @@ function GelenPdfFaturaImport() {
             ? 'suspicious'
             : 'existing'
         const categorySuggestion = suggestIncomingExpenseCategory(matchedSupplier?.name ?? name)
-        // AI kategorisi önce gelir, yoksa client-side öneri, yoksa varsayılan
-        // "Genel Gider" da geçerli — kategori her zaman var
+        // AI kategorisi önce gelir, yoksa client-side öneri, yoksa varsayılan.
         const aiCategory = inv.gider_kategorisi ?? null
         const initialCategory = categorySuggestion ?? aiCategory ?? DEFAULT_GIDER_KATEGORI
-        const hasCategory = !!(aiCategory || categorySuggestion)
+        const kategoriKesin = !!(aiCategory || categorySuggestion)
         const duplicateStatus: GelenDuplicateStatus = duplicateMatch ? 'duplicate' : 'not_duplicate'
-        let parseStatus: GelenParseStatus = 'clean'
-        if (ownCompanySupplier || (inv.hata && !isManualWarning && !hasHeaderForManualReview) || (itemCount === 0 && !hasHeaderForManualReview)) {
-          parseStatus = 'critical_error'
-        } else if (!hasCategory) {
-          // Gerçekten kategori yok (ne AI ne öneri var)
-          parseStatus = 'manual_review'
-        } else if ((isManualWarning || inv.hata || itemCount === 0) && !hasHeaderForManualReview) {
-          // Parse kalitesi düşük VE kritik header alanları da eksik
-          parseStatus = 'manual_review'
-        }
-        // Kategori var + header tam → parse uyarıları olsa bile clean
-        let importStatus: GelenImportStatus = duplicateStatus === 'duplicate'
-          ? 'skipped_duplicate'
-          : parseStatus === 'critical_error'
-            ? 'blocked'
-            : 'importable'
 
-        if (duplicateStatus === 'duplicate') {
-          rowStatus = 'duplicate'
-          message = 'Bu fatura sistemde zaten mevcut'
-        } else if (parseStatus === 'critical_error') {
-          rowStatus = 'hata'
-          message = ownCompanySupplier
-            ? 'Satıcı bizim firma olarak parse edildi; manuel tedarikçi seçimi gerekli'
-            : !inv.fatura_no
-              ? 'Fatura numarası parse edilemedi, manuel kontrol gerekli'
-              : itemCount === 0 && !hasHeaderForManualReview
-                ? 'Kalemler tam parse edilemedi, manuel kontrol gerekli'
-                : inv.hata ?? 'Parse hatası'
-        } else if (parseStatus === 'manual_review') {
-          rowStatus = 'manuel_kategori'
-          message = itemCount === 0
-            ? `Kalemler manuel kontrol gerekli | ${supplierMatchMessage}`
-            : isManualWarning || inv.hata
-              ? `${inv.hata!} | ${supplierMatchMessage}`
-              : supplierMatchMessage
-        } else {
-          rowStatus = supplierMatchStatus === 'new' ? 'yeni_tedarikci' : 'eklenecek'
-          message = supplierMatchMessage
-        }
-        console.log('[row-state]', {
-          invoice_no: inv.fatura_no ?? null,
-          supplier_match_status: supplierMatchStatus,
-          matched_by: matchedBy,
-          duplicate_status: duplicateStatus,
-          duplicate_matched_by: duplicateMatchedBy,
-          parse_status: parseStatus,
-          import_status: importStatus,
-          category_suggestion: categorySuggestion,
-        })
-        console.log('[incoming duplicate check]', {
-          preview_invoice_no_raw: inv.fatura_no ?? null,
-          preview_invoice_no_normalized: invoiceNo || null,
-          preview_supplier_id: matchedSupplier?.id ?? null,
-          preview_tax_number: taxNo || null,
-          preview_supplier_name_normalized: normalizedName || null,
-          duplicate_query_table: 'invoices',
-          duplicate_query_fields: ['id', 'invoice_number', 'supplier_name', 'supplier_tax_no'],
-          duplicate_match_count: duplicateMatches.length,
-          duplicate_matched_invoice_id: duplicateMatch?.id ?? null,
-          duplicate_matched_by: duplicateMatchedBy,
-          final_row_status: rowStatus,
-        })
-        if (duplicateStatus === 'duplicate' || parseStatus === 'critical_error') {
-          console.log('[gelen import]', {
-            satici: inv.satici_adi || null,
-            vkn: normVkn(inv.satici_vkn) || null,
-            fatura_no: inv.fatura_no,
-            kalem_sayisi: itemCount,
-            duplicate: rowStatus === 'duplicate',
-            eslesme: 'bulunamadı',
-            mesaj: message,
-          })
-        }
-        const detectedCity = inv.tedarikci_il ?? inferCityFromAddress(inv.tedarikci_adres) ?? null
-        const autoSubeId = detectedCity
-          ? detectBranch(detectedCity, subeler) ?? globalSubeId
-          : globalSubeId
-        inv.tedarikci_il = detectedCity
-        if (!autoSubeId && rowStatus !== 'duplicate') {
-          rowStatus = 'hata'
-          importStatus = 'blocked'
-          message = detectedCity
-            ? `${detectedCity} için eşleşen şube bulunamadı. Şube seçiniz.`
-            : 'Şehir/şube tespit edilemedi. Şube seçiniz.'
-        }
-        return {
+        // Parse hattı hiçbir kullanılabilir alan üretemediyse satır gerçekten
+        // "okunamadı"dır. Tek bir eksik alan (ör. tarih) bu anlama GELMEZ.
+        const parseFailed = !inv.fatura_no && !inv.fatura_tarihi && !inv.odenecek_tutar && itemCount === 0
+
+        // ── Şube çözümleme ────────────────────────────────────────────────
+        // Gelen faturada şube, faturayı ALAN Köklü biriminden gelir. Tedarikçinin
+        // ili kullanılmaz: tedarikçi Konya'daysa Erzincan şubesiyle eşleşmemesi
+        // normaldir ve bu bir hata değildir.
+        const branch = resolveBranch({
+          adres: inv.musteri_adresi ?? null,
+          il: inv.musteri_il ?? null,
+          branches: subeler,
+          globalSubeId,
+        }, 'gelen')
+
+        inv.tedarikci_il = inv.tedarikci_il ?? inferCityFromAddress(inv.tedarikci_adres) ?? null
+
+        const base: GelenPdfPreviewRow = {
           ...inv,
-          hata: rowStatus === 'hata' ? message : inv.hata,
-          rowStatus,
+          hata: null,
+          rowStatus: 'eklenecek',
+          parseStatus: 'clean',
+          importStatus: 'importable',
+          issues: [],
           supplierMatchMethod: supplierMatch.method,
           supplierMatchMessage,
           supplierMatchStatus,
           duplicateStatus,
-          parseStatus,
-          importStatus,
           duplicateMatchedBy,
           categorySuggestion,
+          kategoriKesin,
+          parseFailed,
           editedName: supplierMatch.supplier?.name ?? name,
           editedVkn: inv.satici_vkn ?? '',
           editedFaturaNo: inv.fatura_no ?? '',
@@ -2046,12 +2199,35 @@ function GelenPdfFaturaImport() {
           editedVade: inv.vade_tarihi ?? '',
           editedTutar: inv.odenecek_tutar != null ? String(inv.odenecek_tutar) : '',
           editedKategori: initialCategory,
-          sube_id: autoSubeId,
+          sube_id: branch.subeId,
+          subeSource: branch.source,
           expanded: false,
         }
+
+        const row = recomputeIncomingRow(base)
+
+        debugImport('[row-state]', {
+          invoice_no: inv.fatura_no ?? null,
+          supplier_match_status: supplierMatchStatus,
+          matched_by: matchedBy,
+          supplier_source: matchedSource?.table ?? null,
+          duplicate_status: duplicateStatus,
+          duplicate_matched_by: duplicateMatchedBy,
+          parse_status: row.parseStatus,
+          import_status: row.importStatus,
+          row_status: row.rowStatus,
+          issue_codes: row.issues.map(issue => issue.code),
+          branch_source: branch.source,
+          branch_city: branch.city,
+          supplier_name_masked: maskName(name),
+          supplier_tax_masked: maskTaxNo(inv.satici_vkn),
+        })
+
+        return row
       })
 
       setPreviewRows(preview)
+      setSkippedFiles(skippedFiles)
       setActivePreviewFilter(null)
       setSelectedPreviewRows(new Set(preview.map((row, index) => row.importStatus === 'importable' ? index : -1).filter(index => index >= 0)))
       setStep('preview')
@@ -2071,7 +2247,9 @@ function GelenPdfFaturaImport() {
         .map(r => ({
           filename:        r.filename,
           fatura_no:       r.editedFaturaNo.trim() || (r.fatura_no ?? ''),
-          fatura_tarihi:   r.editedTarih || r.fatura_tarihi || new Date().toISOString().split('T')[0],
+          // Tarih fallback'i YOK: tarihsiz satır zaten `MISSING_DATE` ile bloklu.
+          // Eskiden buradaki `|| bugün` sessizce yanlış tarih kaydediyordu.
+          fatura_tarihi:   r.editedTarih || r.fatura_tarihi || '',
           vade_tarihi:     r.editedVade || r.vade_tarihi || null,
           senaryo:         r.senaryo ?? null,
           satici_adi:      r.editedName.trim() || (r.satici_adi ?? 'Bilinmiyor'),
@@ -2106,13 +2284,40 @@ function GelenPdfFaturaImport() {
     }
   }
 
+  /**
+   * **Tek mutasyon kapısı.** Satırları değiştirir, hepsini `computeRowState` ile
+   * yeniden hesaplar ve seçimi durumla senkronlar.
+   *
+   * Eskiden beş ayrı handler kendi `rowStatus`/`importStatus` kurallarını
+   * uyguluyordu; durumun eski etikete göre "yapışmasının" sebebi buydu.
+   * Artık her kullanıcı eylemi buradan geçer.
+   */
+  function updateRows(mutate: (row: GelenPdfPreviewRow, index: number) => GelenPdfPreviewRow) {
+    const next = previewRows.map((row, index) => recomputeIncomingRow(mutate(row, index)))
+    setPreviewRows(next)
+    // Eksikleri giderilen satır kendiliğinden seçilir, bloklanan satır seçimden düşer.
+    setSelectedPreviewRows(prev => {
+      const selection = new Set<number>()
+      next.forEach((row, index) => {
+        if (row.importStatus !== 'importable') return
+        const wasBlocked = previewRows[index]?.importStatus !== 'importable'
+        if (wasBlocked || prev.has(index)) selection.add(index)
+      })
+      return selection
+    })
+  }
+
   function toggleExpand(idx: number) {
     setPreviewRows(prev => prev.map((r, i) => i === idx ? { ...r, expanded: !r.expanded } : r))
   }
 
   function removeRow(idx: number) {
-    setPreviewRows(prev => prev.filter((_, i) => i !== idx))
-    setSelectedPreviewRows(new Set())
+    const next = previewRows.filter((_, i) => i !== idx)
+    setPreviewRows(next)
+    // İndeksler kaydığı için seçim yeniden kurulur; importable satırlar seçili kalır.
+    setSelectedPreviewRows(new Set(
+      next.map((row, index) => row.importStatus === 'importable' ? index : -1).filter(index => index >= 0)
+    ))
   }
 
   function resetAll() {
@@ -2125,26 +2330,21 @@ function GelenPdfFaturaImport() {
     setParseProgress('')
     setParsedCount(0)
     setTotalPdfCount(0)
+    setSkippedFiles([])
   }
 
+  /** Toplu şube ataması — duplicate dışındaki her satıra uygulanır. */
   function applyGlobalSube(subeId: string | null) {
     setGlobalSubeId(subeId)
-    setPreviewRows(prev => prev.map(r => {
-      const next = { ...r, sube_id: subeId }
-      if (subeId && r.duplicateStatus !== 'duplicate' && r.parseStatus !== 'critical_error') {
-        next.importStatus = 'importable'
-        next.rowStatus = r.supplierMatchStatus === 'new' ? 'yeni_tedarikci' : 'eklenecek'
-        next.hata = null
-      } else if (!subeId && r.duplicateStatus !== 'duplicate') {
-        next.importStatus = 'blocked'
-        next.rowStatus = 'hata'
-        next.hata = 'Şube seçiniz.'
-      }
-      return next
-    }))
-    setSelectedPreviewRows(subeId
-      ? new Set(previewRows.map((r, index) => r.duplicateStatus !== 'duplicate' && r.parseStatus !== 'critical_error' ? index : -1).filter(index => index >= 0))
-      : new Set())
+    updateRows(row => row.duplicateStatus === 'duplicate'
+      ? row
+      : { ...row, sube_id: subeId, subeSource: subeId ? 'global' : 'none' })
+  }
+
+  function setRowSube(idx: number, subeId: string | null) {
+    updateRows((row, index) => index === idx
+      ? { ...row, sube_id: subeId, subeSource: subeId ? 'manual' : 'none' }
+      : row)
   }
 
   function toggleRowSelection(idx: number) {
@@ -2169,8 +2369,9 @@ function GelenPdfFaturaImport() {
 
   function applyBulkCategory() {
     if (selectedPreviewRows.size === 0) return
-    setPreviewRows(prev => prev.map((row, idx) => selectedPreviewRows.has(idx) ? applyIncomingCategory(row, bulkCategory) : row))
-    setSelectedPreviewRows(new Set())
+    // Seçim KORUNUR: eskiden toplu kategori atamasından sonra seçim sıfırlanıyor,
+    // kullanıcı az önce kategorilediği satırları tekrar işaretlemek zorunda kalıyordu.
+    updateRows((row, idx) => selectedPreviewRows.has(idx) ? applyIncomingCategory(row, bulkCategory) : row)
   }
 
   // ── Upload ────────────────────────────────────────────
@@ -2237,36 +2438,42 @@ function GelenPdfFaturaImport() {
 
   // ── Önizleme ──────────────────────────────────────────
   if (step === 'preview') {
-    const eklenecek    = previewRows.filter(r => r.supplierMatchStatus === 'existing' && r.duplicateStatus !== 'duplicate').length
-    const yeniTed      = previewRows.filter(r => r.supplierMatchStatus === 'new' && r.duplicateStatus !== 'duplicate').length
-    const duplicate    = previewRows.filter(r => r.duplicateStatus === 'duplicate').length
-    const manuelKat    = previewRows.filter(r => r.parseStatus === 'manual_review').length
-    const hatali       = previewRows.filter(r => r.parseStatus === 'critical_error').length
+    // Tüm sayaçlar TEK kaynaktan — `rowStatus` — türetilir. Bir satır aynı anda
+    // iki karta birden sayılamaz; kartların toplamı satır sayısına eşittir.
+    const rowsWithStatus = previewRows.map((row, index) => ({
+      row,
+      index,
+      primaryStatus: getPrimaryPreviewStatus(row),
+    }))
+    const countBy = (status: GelenPrimaryPreviewStatus) =>
+      rowsWithStatus.filter(entry => entry.primaryStatus === status).length
+    const eklenecek = countBy('existing_supplier')
+    const yeniTed   = countBy('new_supplier')
+    const duplicate = countBy('duplicate')
+    const manuelKat = countBy('manual_review')
+    const eksikBilgi = countBy('eksik_bilgi')
+    const hatali    = countBy('parse_error')
     const importableIndexes = previewRows.map((row, index) => row.importStatus === 'importable' ? index : -1).filter(index => index >= 0)
     const importable = importableIndexes.filter(index => selectedPreviewRows.has(index)).length
-    const batchTotal = previewRows.filter(r => r.importStatus === 'importable').reduce((s, r) => s + (r.odenecek_tutar ?? 0), 0)
+    const rowAmount = (r: GelenPdfPreviewRow) => r.editedTutar !== '' ? Number(r.editedTutar) : (r.odenecek_tutar ?? 0)
+    const batchTotal = previewRows.filter(r => r.importStatus === 'importable').reduce((s, r) => s + rowAmount(r), 0)
     const selectedTotal = previewRows
       .filter((r, index) => r.importStatus === 'importable' && selectedPreviewRows.has(index))
-      .reduce((s, r) => s + (r.odenecek_tutar ?? 0), 0)
+      .reduce((s, r) => s + rowAmount(r), 0)
     const filterLabels: Record<GelenPrimaryPreviewStatus, string> = {
       existing_supplier: 'Tedarikçi Mevcut',
       new_supplier: 'Yeni Tedarikçi',
       duplicate: 'Duplicate',
       manual_review: 'Manuel Kategori',
+      eksik_bilgi: 'Eksik Bilgi',
       parse_error: 'Parse Hatası',
     }
-    const visibleRows = previewRows
-      .map((row, index) => ({ row, index, primaryStatus: getPrimaryPreviewStatus(row) }))
-      .filter(({ row }) => {
-        if (!activePreviewFilter) return true
-        if (activePreviewFilter === 'existing_supplier') return row.supplierMatchStatus === 'existing' && row.duplicateStatus !== 'duplicate'
-        if (activePreviewFilter === 'new_supplier') return row.supplierMatchStatus === 'new' && row.duplicateStatus !== 'duplicate'
-        if (activePreviewFilter === 'duplicate') return row.duplicateStatus === 'duplicate'
-        if (activePreviewFilter === 'manual_review') return row.parseStatus === 'manual_review'
-        return row.parseStatus === 'critical_error'
-      })
+    const visibleRows = rowsWithStatus
+      .filter(({ primaryStatus }) => !activePreviewFilter || primaryStatus === activePreviewFilter)
+    // Duplicate dışındaki her satır seçilebilir; seçili olsa bile bloklu satır
+    // gönderilmez (`importStatus` filtresi handleImport'ta).
     const selectableVisibleIndexes = visibleRows
-      .filter(({ row }) => row.duplicateStatus !== 'duplicate' && row.parseStatus !== 'critical_error')
+      .filter(({ row }) => row.importStatus === 'importable')
       .map(({ index }) => index)
     const allVisibleSelected = selectableVisibleIndexes.length > 0 && selectableVisibleIndexes.every(idx => selectedPreviewRows.has(idx))
     const selectedCount = selectedPreviewRows.size
@@ -2297,7 +2504,7 @@ function GelenPdfFaturaImport() {
           </button>
         </div>
 
-        <div className="grid grid-cols-6 gap-2">
+        <div className="grid grid-cols-7 gap-2">
           <button type="button" onClick={() => setCardFilter('existing_supplier')} className={cardClass('existing_supplier', 'bg-green-50 border border-green-200 rounded-lg p-3')}>
             <div className="text-xs text-green-600 font-medium">Tedarikçi Mevcut</div>
             <div className="text-2xl font-bold text-green-700">{eklenecek}</div>
@@ -2318,10 +2525,15 @@ function GelenPdfFaturaImport() {
             <div className="text-2xl font-bold text-orange-600">{manuelKat}</div>
             <div className="text-xs text-orange-500">seçim gerekli</div>
           </button>
+          <button type="button" onClick={() => setCardFilter('eksik_bilgi')} className={cardClass('eksik_bilgi', 'bg-amber-50 border border-amber-200 rounded-lg p-3')}>
+            <div className="text-xs text-amber-700 font-medium">Eksik Bilgi</div>
+            <div className="text-2xl font-bold text-amber-700">{eksikBilgi}</div>
+            <div className="text-xs text-amber-600">tamamlanmalı</div>
+          </button>
           <button type="button" onClick={() => setCardFilter('parse_error')} className={cardClass('parse_error', 'bg-red-50 border border-red-200 rounded-lg p-3')}>
             <div className="text-xs text-red-600 font-medium">Parse Hatası</div>
             <div className="text-2xl font-bold text-red-600">{hatali}</div>
-            <div className="text-xs text-red-500">manuel kontrol</div>
+            <div className="text-xs text-red-500">okunamadı</div>
           </button>
           <div className="bg-white dark:bg-gray-800 border rounded-lg p-3">
             <div className="text-xs text-gray-500 dark:text-gray-400 font-medium">Batch / Seçili Toplam</div>
@@ -2402,6 +2614,24 @@ function GelenPdfFaturaImport() {
 
         {error && <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-4 py-3">{error}</p>}
 
+        {skippedFiles.length > 0 && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm">
+            <div className="font-semibold text-red-800">
+              {skippedFiles.length} dosya hiç okunamadı ve listeye alınamadı
+            </div>
+            <ul className="mt-1 space-y-0.5">
+              {skippedFiles.map(f => (
+                <li key={f.name} className="text-xs text-red-700">
+                  <span className="font-mono">{f.name}</span> — {f.reason}
+                </li>
+              ))}
+            </ul>
+            <div className="mt-1 text-xs text-red-600">
+              Bu faturaları tek tek PDF olarak yükleyin veya Gelen Faturalar ekranından elle girin.
+            </div>
+          </div>
+        )}
+
         {editRowIdx !== null && (
           <GelenPdfEditModal
             row={previewRows[editRowIdx]}
@@ -2409,35 +2639,26 @@ function GelenPdfFaturaImport() {
             subeler={subeler}
             onClose={() => setEditRowIdx(null)}
             onSave={(idx, updated) => {
-              setPreviewRows(prev => prev.map((r, i) => {
+              // Tek kural: birleştir, `updateRows` yeniden hesaplasın.
+              // Eskiden burada kendi `hasRequired` kontrolü vardı ve eksik varsa
+              // satırı `critical_error` yapıyordu; `applyIncomingCategory` de o
+              // durumda erken döndüğü için satır bir daha asla açılmıyordu.
+              updateRows((r, i) => {
                 if (i !== idx) return r
                 const merged = { ...r, ...updated }
-                if (merged.duplicateStatus !== 'duplicate') {
-                  const hasRequired = !!merged.editedName.trim() && !!merged.editedFaturaNo.trim() && !!merged.editedTutar && (merged.kalemler?.length ?? 0) > 0
-                  const forcedExistingByTax = merged.supplierMatchMethod === 'tax'
-                  if (!hasRequired) {
-                    merged.rowStatus = 'hata'
-                    merged.parseStatus = 'critical_error'
-                    merged.importStatus = 'blocked'
-                    merged.hata = 'Eksik veri var, manuel kontrol gerekli'
-                  } else {
-                    Object.assign(merged, applyIncomingCategory(merged, merged.editedKategori))
-                  }
-                  if (forcedExistingByTax && merged.parseStatus !== 'critical_error') {
-                    merged.supplierMatchMessage = 'Tedarikçi VKN/TCKN ile eşleşti'
-                  }
+                if (merged.supplierMatchMethod === 'tax') {
+                  merged.supplierMatchMessage = 'Tedarikçi VKN/TCKN ile eşleşti'
                 }
-                console.log('[gelen edit final]', {
+                debugImport('[gelen edit final]', {
                   fatura_no: merged.editedFaturaNo,
-                  satici: merged.editedName,
-                  vkn: normVkn(merged.editedVkn) || null,
+                  satici_masked: maskName(merged.editedName),
+                  vkn_masked: maskTaxNo(merged.editedVkn),
                   toplam_tutar: merged.editedTutar,
                   kalem_sayisi: merged.kalemler?.length ?? 0,
                   supplier_match_method: merged.supplierMatchMethod,
-                  durum: merged.rowStatus,
                 })
                 return merged
-              }))
+              })
             }}
           />
         )}
@@ -2488,19 +2709,26 @@ function GelenPdfFaturaImport() {
                 const isDup     = primaryStatus === 'duplicate'
                 const isYeni    = primaryStatus === 'new_supplier'
                 const isHata    = primaryStatus === 'parse_error'
+                const isEksik   = primaryStatus === 'eksik_bilgi'
                 const isManuel  = primaryStatus === 'manual_review'
                 const isExistingSupplier = primaryStatus === 'existing_supplier'
+                // Duplicate dışındaki HER satırda düzeltme kontrolleri açıktır —
+                // kullanıcının çıkışsız kalmasının ana sebebi bunların gizlenmesiydi.
+                const editable = !isDup
 
                 const rowBg = isDup    ? 'bg-gray-50 dark:bg-gray-700 opacity-60'
-                  : isYeni   ? 'bg-yellow-50'
                   : isHata   ? 'bg-red-50'
+                  : isEksik  ? 'bg-amber-50'
                   : isManuel ? 'bg-orange-50'
+                  : isYeni   ? 'bg-yellow-50'
                   : 'bg-white dark:bg-gray-800'
 
                 const badge = isDup
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-gray-200 text-gray-600 dark:text-gray-300">Duplicate</span>
                   : isHata
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 border border-red-200">Parse Hatası</span>
+                  : isEksik
+                  ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800 border border-amber-200">Eksik Bilgi</span>
                   : isManuel
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-orange-100 text-orange-700 border border-orange-200">Manuel Kategori</span>
                   : isExistingSupplier
@@ -2509,28 +2737,31 @@ function GelenPdfFaturaImport() {
                   ? <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800 border border-yellow-200">Yeni Tedarikçi</span>
                   : <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 border border-green-200">Eklenecek</span>
 
-                const subeAdi = row.sube_id ? (subeler.find(s => s.id === row.sube_id)?.ad ?? '?') : <span className="text-gray-300">—</span>
+                const subeAutoLabel = row.sube_id ? branchSourceLabel(row.subeSource) : null
 
                 return (
                   <React.Fragment key={idx}>
                     <tr className={`${rowBg} border-t align-top`}>
                       <td className="px-2 py-2.5 text-center">
-                        {!isDup && !isHata ? (
+                        {editable ? (
                           <input
                             type="checkbox"
                             checked={selectedPreviewRows.has(idx)}
                             onChange={() => toggleRowSelection(idx)}
-                            className="h-4 w-4 rounded border-gray-300 text-[#C8102E] focus:ring-[#C8102E]"
+                            disabled={row.importStatus !== 'importable'}
+                            title={row.importStatus !== 'importable' ? 'Eksikler giderilince seçilebilir' : undefined}
+                            className="h-4 w-4 rounded border-gray-300 text-[#C8102E] focus:ring-[#C8102E] disabled:opacity-30"
                             aria-label="Satırı seç"
                           />
                         ) : null}
                       </td>
                       <td className="px-3 py-2.5 overflow-hidden">{badge}</td>
                       <td className="px-3 py-2.5 overflow-hidden">
-                        {(isYeni || isManuel) && !isExistingSupplier && !isDup && !isHata ? (
+                        {editable && !isExistingSupplier ? (
                           <input
                             value={row.editedName}
-                            onChange={e => setPreviewRows(prev => prev.map((r, i) => i === idx ? { ...r, editedName: e.target.value } : r))}
+                            onChange={e => updateRows((r, i) => i === idx ? { ...r, editedName: e.target.value, satici_adi: e.target.value } : r)}
+                            placeholder="Tedarikçi adı"
                             className="w-full min-w-0 border rounded px-2 py-1 text-sm focus:outline-none focus:ring-1 focus:ring-[#C8102E]"
                           />
                         ) : (
@@ -2544,27 +2775,24 @@ function GelenPdfFaturaImport() {
                             {row.supplierMatchMessage}
                           </div>
                         )}
-                        {isDup && <div className="max-h-10 overflow-hidden text-xs leading-snug text-gray-500 mt-0.5">Bu fatura sistemde zaten mevcut</div>}
-                        {isHata && row.hata && <div className="max-h-10 overflow-hidden break-words text-xs leading-snug text-red-600 mt-0.5" title={row.hata}>{row.hata}</div>}
+                        {/* Tüm eksikler birlikte listelenir; şube mesajı tarih/kalem hatasını EZMEZ. */}
+                        <IssueList issues={row.issues} compact />
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-gray-700 dark:text-gray-300 overflow-hidden truncate" title={row.fatura_no ?? undefined}>
-                        {row.fatura_no ?? <span className="text-gray-400 dark:text-gray-500">—</span>}
+                      <td className="px-3 py-2.5 font-mono text-xs text-gray-700 dark:text-gray-300 overflow-hidden truncate" title={row.editedFaturaNo || undefined}>
+                        {row.editedFaturaNo || <span className="font-sans text-gray-400 dark:text-gray-500">— Düzenle ile girin</span>}
                       </td>
                       <td className="px-3 py-2.5 text-gray-600 dark:text-gray-300 whitespace-nowrap text-xs">
-                        <div>{row.fatura_tarihi ?? '—'}</div>
-                        {row.vade_tarihi && (
-                          <div className="text-orange-500">vade: {row.vade_tarihi}</div>
+                        <div>{row.editedTarih || <span className="text-gray-400 dark:text-gray-500">— Düzenle ile girin</span>}</div>
+                        {row.editedVade && (
+                          <div className="text-orange-500">vade: {row.editedVade}</div>
                         )}
                       </td>
                       <td className="px-3 py-2.5 overflow-hidden">
-                        {!isHata && !isDup ? (
+                        {editable ? (
                           <>
                             <select
                               value={row.editedKategori}
-                              onChange={e => setPreviewRows(prev => prev.map((r, i) => {
-                                if (i !== idx) return r
-                                return applyIncomingCategory(r, e.target.value)
-                              }))}
+                              onChange={e => updateRows((r, i) => i === idx ? applyIncomingCategory(r, e.target.value) : r)}
                               className="w-full min-w-0 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-[#C8102E] bg-white dark:bg-gray-800"
                             >
                               {GIDER_KATEGORILERI.map(k => (
@@ -2582,46 +2810,34 @@ function GelenPdfFaturaImport() {
                         )}
                       </td>
                       <td className="px-3 py-2.5 text-xs text-gray-600 dark:text-gray-300 overflow-hidden">
-                        {!isDup && !isHata ? (
-                          <select
-                            value={row.sube_id ?? ''}
-                            onChange={e => {
-                              const subeId = e.target.value || null
-                              setPreviewRows(prev => prev.map((r, i) => {
-                                if (i !== idx) return r
-                                if (!subeId) return { ...r, sube_id: null, importStatus: 'blocked', rowStatus: 'hata', hata: 'Şube seçiniz.' }
-                                if (r.duplicateStatus === 'duplicate' || r.parseStatus === 'critical_error') return { ...r, sube_id: subeId }
-                                return {
-                                  ...r,
-                                  sube_id: subeId,
-                                  importStatus: 'importable',
-                                  rowStatus: r.supplierMatchStatus === 'new' ? 'yeni_tedarikci' : 'eklenecek',
-                                  hata: null,
-                                }
-                              }))
-                              setSelectedPreviewRows(prev => new Set(prev).add(idx))
-                            }}
-                            className="w-full min-w-0 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-[#C8102E] bg-white dark:bg-gray-800"
-                          >
-                            <option value="">—</option>
-                            {subeler.map(s => <option key={s.id} value={s.id}>{s.ad}</option>)}
-                          </select>
+                        {editable ? (
+                          <>
+                            <select
+                              value={row.sube_id ?? ''}
+                              onChange={e => setRowSube(idx, e.target.value || null)}
+                              className="w-full min-w-0 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-[#C8102E] bg-white dark:bg-gray-800"
+                            >
+                              <option value="">— Şube seçin</option>
+                              {subeler.map(s => <option key={s.id} value={s.id}>{s.ad}</option>)}
+                            </select>
+                            {subeAutoLabel && (
+                              <div className="mt-1 truncate text-[11px] text-blue-700" title={subeAutoLabel}>{subeAutoLabel}</div>
+                            )}
+                          </>
                         ) : (
                           <span className="text-gray-300">—</span>
                         )}
                       </td>
                       <td className="px-2 py-2.5 text-right text-gray-600 dark:text-gray-300 overflow-hidden">
-                        {isHata ? (
-                          <span className="inline-block max-w-full truncate align-bottom text-red-500 text-xs" title={row.hata ?? undefined}>{row.hata?.slice(0, 30)}</span>
-                        ) : (
-                          row.kalemler?.length ?? 0
-                        )}
+                        {/* Kalem sayısı artık hata mesajıyla DEĞİŞTİRİLMEZ; mesajlar
+                            tedarikçi hücresindeki IssueList'te durur. */}
+                        {row.kalemler?.length ?? 0}
                       </td>
                       <td className={`px-3 py-2.5 text-right font-semibold whitespace-nowrap ${isDup ? 'text-gray-400 dark:text-gray-500' : 'text-gray-900 dark:text-gray-100'}`}>
                         {row.editedTutar ? fmtAmt(Number(row.editedTutar)) : fmtAmt(row.odenecek_tutar)}
                       </td>
                       <td className="px-1 py-2.5 text-center">
-                        {!isHata && (row.kalemler?.length ?? 0) > 0 && (
+                        {(row.kalemler?.length ?? 0) > 0 && (
                           <button
                             onClick={() => toggleExpand(idx)}
                             className="inline-flex w-full justify-center text-gray-400 dark:text-gray-500 hover:text-gray-600 text-xs"
