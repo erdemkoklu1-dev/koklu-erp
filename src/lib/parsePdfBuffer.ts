@@ -1,6 +1,7 @@
 import { parseIncomingInvoiceV2 } from './gelen-fatura-parser-v2/genericIncomingInvoiceParser'
 import { classifyIncomingParseQuality, mapIncomingQualityToLegacy } from './gelen-fatura-parser-v2/parserQuality'
 import { applyTaxBasis, detectTaxBasis, deriveSubtotal, reconcileVatTotal } from './invoice-parse/line-tax-basis'
+import { findLabelledDateFromLayout } from './invoice-parse/layout-dates'
 
 /**
  * Başlık alanlarına ait kalite kodları. Yeniden sınıflandırmada bunlar
@@ -1685,15 +1686,30 @@ export async function parsePdfBuffer(
       ? `${duzenlemeTarihi[3]}-${duzenlemeTarihi[2].padStart(2, '0')}-${duzenlemeTarihi[1].padStart(2, '0')}`
       : null) ?? findDate(/D[üu]zenleme\s+Tarihi\s*[:\s]/i)
 
+    // Son çare: YERLEŞİMDEN oku. Bazı şablonlarda (SEMİHLER) `Fatura Tarihi:`
+    // etiketi ile değeri AYRI satırlarda durur ve etiketin kendi satırında
+    // yalnız saat yazar; metin tabanlı arama tarihi hiç göremez.
+    const layoutInvoiceDate = () => findLabelledDateFromLayout(
+      lines,
+      [/Fatura\s*Tarihi/iu, /D[üu]zenleme\s*Tarihi/iu],
+      parseDate,
+    )?.value ?? null
+
     result.fatura_tarihi = faturaT ?? duzenlemeT ??
-      parseDate(findField(text, 'Fatura\\s+Tarihi[:\\s]+([\\d.\\-/\\s]{6,20})'))
+      parseDate(findField(text, 'Fatura\\s+Tarihi[:\\s]+([\\d.\\-/\\s]{6,20})')) ??
+      layoutInvoiceDate()
 
     result.vade_tarihi =
       (sonOdemeTarihi ? `${sonOdemeTarihi[3]}-${sonOdemeTarihi[2].padStart(2, '0')}-${sonOdemeTarihi[1].padStart(2, '0')}` : null) ??
       findDate(/Son\s+[ÖO]deme\s+Tarihi\s*[:\s]/i) ??
       findDate(/Vade\s+Tarihi\s*[:\s]/i) ??
       findDate(/VADESİ\s*[:\s]/i) ??
-      parseDate(findField(text, 'Son\\s+[ÖO]deme\\s+Tarihi[:\\s]+([\\d.\\-/\\s]{6,20})'))
+      parseDate(findField(text, 'Son\\s+[ÖO]deme\\s+Tarihi[:\\s]+([\\d.\\-/\\s]{6,20})')) ??
+      findLabelledDateFromLayout(
+        lines,
+        [/Son\s*[ÖOöo]deme\s*Tarihi/iu, /Vade\s*Tarihi/iu, /VADES[İI]/iu],
+        parseDate,
+      )?.value ?? null
 
     // ── Senaryo ──────────────────────────────────────────────────
     if (/TEMELFATURA/i.test(text)) result.senaryo = 'TEMELFATURA'

@@ -36,6 +36,49 @@ describe('gelen fatura koordinat adapterı', () => {
     assert.equal(items[0].miktar, 1)
   })
 
+  test('açıklamadaki kapasiteyi (9,4M3) miktar sanmaz — sütun kanıtı şart', () => {
+    // SEMİHLER azot faturası yerleşimi. Açıklama hücresi `9,4M3` taşıyor ve
+    // gömülü-birim kalıbına uyuyor; ama Miktar sütunu x=313'te ilan edilmiş.
+    // Eskiden bu hücre miktar sanılıyor, satır toplamı 9,43 × 500 = 4715
+    // olarak uyduruluyordu (faturada yazan 500,00 değil).
+    const items = parseIncomingLayoutLines([
+      line([[28, 'Sıra'], [50, 'Malzeme /'], [145, 'Malzeme / Hizmet Açıklaması'], [313, 'Miktar'], [357, 'Birim Fiyat'], [407, 'KDV Oranı'], [455, 'KDV Tutarı'], [506, 'Malzeme / Hizmet'], [527, 'Tutarı']]),
+      line([[28, '1'], [43, 'UN1079'], [93, 'AZOT GAZI'], [142, '9,4M3'], [299, '1'], [306, 'Adet'], [350, '500,0000'], [390, 'TL'], [402, '%'], [413, '20,00'], [447, '100,00'], [477, 'TL'], [501, '500,00'], [530, 'TL']]),
+      line([[380, 'Mal / Hizmet Toplam Tutarı'], [535, '500,00'], [565, 'TL']]),
+    ])
+    assert.equal(items.length, 1)
+    assert.equal(items[0].urun_kodu, 'UN1079')
+    assert.equal(items[0].urun_adi, 'AZOT GAZI 9,4M3')
+    assert.equal(items[0].miktar, 1)
+    assert.equal(items[0].birim, 'Adet')
+    assert.equal(items[0].birim_fiyat, 500)
+    assert.equal(items[0].kdv_orani, 20)
+    assert.equal(items[0].kdv_tutari, 100)
+    assert.equal(items[0].satir_toplam, 500)
+  })
+
+  test('salt para birimi hücresi (TL) satır tutarı sanılmaz', () => {
+    const items = parseIncomingLayoutLines([
+      line([[28, 'Sıra No'], [145, 'Açıklama'], [313, 'Miktar'], [357, 'Birim Fiyat'], [506, 'Mal Hizmet Tutarı']]),
+      line([[28, '1'], [93, 'HİZMET'], [299, '2'], [306, 'Adet'], [350, '100,00'], [390, 'TL'], [501, '200,00'], [530, 'TL']]),
+    ])
+    assert.equal(items.length, 1)
+    assert.equal(items[0].satir_toplam, 200)
+  })
+
+  test('iskonto sonrası sütun varken iskonto ÖNCESİ tutar alınmaz', () => {
+    // Perakende şablonu: `Brüt Tutar | İskonto Tutar | İsk. Sonrası Brüt Tutar`
+    const items = parseIncomingLayoutLines([
+      line([[33, 'Ürün Kodu'], [78, 'Ürün Barkodu'], [194, 'Ürün Adı'], [296, 'Miktar'], [331, 'Birim'], [363, 'Birim Fiyat'], [413, 'Brüt Tutar'], [456, 'İskonto Tutar'], [557, 'KDV']]),
+      line([[509, 'İsk. Sonrası'], [511, 'Brüt Tutar']]),
+      line([[37, '30001491'], [77, '08683130139561'], [128, 'OMO EXPRESS FRESH'], [306, '1'], [334, 'Adet'], [372, '256,95 TRY'], [434, '256.95'], [484, '117.00'], [519, '139.95'], [561, '20']]),
+    ])
+    assert.equal(items.length, 1)
+    assert.equal(items[0].birim_fiyat, 256.95)
+    assert.equal(items[0].iskonto_tutari, 117)
+    assert.equal(items[0].satir_toplam, 139.95)
+  })
+
   test('seri no ve açıklama tarihini miktar sanmadan TSE sütunlarını ayırır', () => {
     const items = parseIncomingLayoutLines([
       line([[27, 'Sıra No'], [66, 'Ürün Kodu'], [215, 'Malzeme/Hizmet Açıklaması'], [419, 'Miktar'], [452, 'Birim Fiyat'], [499, 'KDV %'], [532, 'Mal Hizmet Tutarı']]),

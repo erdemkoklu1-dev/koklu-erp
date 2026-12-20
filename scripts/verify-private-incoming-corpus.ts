@@ -38,6 +38,14 @@ import {
 
 const ARCHIVE = path.resolve(process.argv[2] ?? 'tests/private-fixtures/gelen-faturalar-2026-07-ilk15gun.zip')
 
+/**
+ * Arşiv dışındaki tekil PDF fixture'ları. Dosya yoksa sessizce atlanır —
+ * private fixture'lar repoya commit EDİLMEZ.
+ */
+export const SINGLE_PDF_FIXTURES = [
+  'tests/private-fixtures/semihler.pdf',
+] as const
+
 /** Corpus'un bilinen büyüklüğü. Sapma, arşivin değiştiğini gösterir. */
 export const EXPECTED_INVOICES = 15
 export const EXPECTED_ITEMS = 89
@@ -89,6 +97,42 @@ export const TSE_ORACLE: Record<string, InvoiceOracle> = {
       satir_toplam: 336.14,
     }],
   },
+}
+
+/**
+ * SEMİHLER faturası — GOREV.md Faz 1'de bildirilen satır.
+ *
+ * Bildirilen belirti: "VKN ile eşleşmiş, tutar ₺600,00, tarih ve kategori boş",
+ * şube seçilse de içe aktarılamıyor. Kök nedenler:
+ *   • `Fatura Tarihi:` etiketi ile değeri AYRI satırlarda (etiket satırında
+ *     yalnız saat var) ⇒ tarih `null` ⇒ `invoice_date_missing` ⇒ `parse_hatasi`.
+ *   • Açıklamadaki `9,4M3` (azot tüpü hacmi) MİKTAR sanılıyordu ⇒ miktar 9,43,
+ *     satır toplamı 9,43 × 500 = ₺4.715 (faturada yazan ₺500,00 değil).
+ */
+export const SEMIHLER_ORACLE: InvoiceOracle = {
+  fatura_no: 'SEM2026000004821',
+  fatura_tarihi: '2026-12-04',
+  satici_vkn: '7600070354',
+  alici_vkn: KOKLU_VKN,
+  mal_hizmet_toplami: 500,
+  kdv_tutari: 100,
+  odenecek_tutar: 600,
+  kalemler: [{
+    urun_kodu: 'UN1079',
+    urun_adi: 'AZOT GAZI 9,4M3',
+    miktar: 1,
+    birim: 'Adet',
+    birim_fiyat: 500,
+    iskonto_tutari: 0,
+    kdv_orani: 20,
+    kdv_tutari: 100,
+    satir_toplam: 500,
+  }],
+}
+
+/** Tekil PDF fixture'larının sabit oracle'ları (dosya adına göre). */
+export const SINGLE_PDF_ORACLES: Record<string, InvoiceOracle> = {
+  'semihler.pdf': SEMIHLER_ORACLE,
 }
 
 /** Dosya adı `<faturaNo>_<vkn>_<unvan>.pdf` — bağımsız doğrulama kanıtı. */
@@ -157,6 +201,51 @@ export async function auditIncomingCorpus(archivePath: string): Promise<CorpusRe
   return { invoices: entries.length, items, grandTotal: round2(grandTotal), mismatches, oracleChecked, rows }
 }
 
+export interface SinglePdfReport {
+  file: string
+  parsed: boolean
+  mismatches: Mismatch[]
+  row: Record<string, string | number> | null
+}
+
+/**
+ * Arşiv dışı tekil PDF fixture'larını denetler.
+ *
+ * Dosya yoksa `parsed: false` döner — private fixture'lar commit edilmediği için
+ * bu normal bir durumdur, hata değildir.
+ */
+export async function auditSinglePdfFixtures(files: readonly string[] = SINGLE_PDF_FIXTURES): Promise<SinglePdfReport[]> {
+  const reports: SinglePdfReport[] = []
+  for (const file of files) {
+    const full = path.resolve(file)
+    if (!fs.existsSync(full)) {
+      reports.push({ file, parsed: false, mismatches: [], row: null })
+      continue
+    }
+    const name = path.basename(full)
+    const parsed = await parsePdfBuffer(fs.readFileSync(full), name, 'gelen')
+    const mismatches = auditParsedInvoice(parsed, { direction: 'gelen', label: name })
+    const oracle = SINGLE_PDF_ORACLES[name]
+    if (oracle) mismatches.push(...auditAgainstOracle(parsed, oracle))
+    reports.push({
+      file,
+      parsed: true,
+      mismatches,
+      row: {
+        dosya: name,
+        fatura: String(parsed.fatura_no ?? '').trim() || '<boş>',
+        tarih: parsed.fatura_tarihi ?? '—',
+        satıcı: maskName(parsed.satici_adi) ?? '<boş>',
+        vkn: maskTaxNo(parsed.satici_vkn) ?? '<boş>',
+        kalem: parsed.kalemler.length,
+        ödenecek: Number(parsed.odenecek_tutar ?? 0).toFixed(2),
+        durum: parsed.parse_durumu ?? '—',
+      },
+    })
+  }
+  return reports
+}
+
 /** Corpus büyüklüğü sapmaları — arşivin değiştiğini gösterir. */
 export function corpusSizeProblems(report: CorpusReport): string[] {
   const problems: string[] = []
@@ -181,12 +270,25 @@ if (invokedDirectly) {
   const report = await auditIncomingCorpus(ARCHIVE)
   console.table(report.rows)
 
+  const singles = await auditSinglePdfFixtures()
+  const presentSingles = singles.filter(single => single.parsed)
+  if (presentSingles.length > 0) {
+    console.table(presentSingles.map(single => single.row))
+  }
+  for (const single of singles) {
+    if (!single.parsed) console.log(`ATLANDI (fixture yok): ${single.file}`)
+    for (const problem of single.mismatches) {
+      report.mismatches.push(problem)
+    }
+  }
+
   const sizeProblems = corpusSizeProblems(report)
   console.log(
     `INCOMING_CORPUS fatura=${report.invoices}/${EXPECTED_INVOICES} ` +
     `kalem=${report.items}/${EXPECTED_ITEMS} ` +
     `toplam=${report.grandTotal.toFixed(2)} ` +
     `oracle=${report.oracleChecked.length}/${Object.keys(TSE_ORACLE).length} ` +
+    `tekil=${presentSingles.length}/${SINGLE_PDF_FIXTURES.length} ` +
     `alan_hatasi=${report.mismatches.length}`,
   )
 

@@ -21,9 +21,11 @@ import { describe, it } from 'node:test'
 
 const INCOMING_ARCHIVE = path.resolve('tests/private-fixtures/gelen-faturalar-2026-07-ilk15gun.zip')
 const OUTGOING_ARCHIVE = path.resolve('tests/private-fixtures/GidenArşivTemmuz.zip')
+const SEMIHLER_PDF = path.resolve('tests/private-fixtures/semihler.pdf')
 
 const hasIncoming = fs.existsSync(INCOMING_ARCHIVE)
 const hasOutgoing = fs.existsSync(OUTGOING_ARCHIVE)
+const hasSemihler = fs.existsSync(SEMIHLER_PDF)
 
 describe('gelen fatura private corpus (Temmuz ilk 15 gün)', { skip: hasIncoming ? false : 'private fixture yok' }, () => {
   it('15 fatura / 89 kalem / ₺126.556,85 ve SIFIR alan hatası', async () => {
@@ -84,5 +86,24 @@ describe('giden fatura private corpus (Temmuz arşivi)', { skip: hasOutgoing ? f
       }
     }
     assert.deepEqual(problems, [])
+  })
+})
+
+describe('SEMİHLER faturası (GOREV.md Faz 1 bildirimi)', { skip: hasSemihler ? false : 'private fixture yok' }, () => {
+  it('sabit oracle ile BİREBİR uyuşur ve parse temiz olur', async () => {
+    const { SEMIHLER_ORACLE, auditSinglePdfFixtures } = await import('../scripts/verify-private-incoming-corpus.ts')
+    const [report] = await auditSinglePdfFixtures(['tests/private-fixtures/semihler.pdf'])
+
+    assert.equal(report.parsed, true)
+    assert.deepEqual(
+      report.mismatches.map(problem => `${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`),
+      [],
+    )
+    // Bildirilen belirtinin iki kök nedeni: tarih okunamıyordu ve açıklamadaki
+    // kapasite (9,4M3) miktar sanılıyordu.
+    assert.equal(SEMIHLER_ORACLE.fatura_tarihi, '2026-12-04')
+    assert.equal(SEMIHLER_ORACLE.kalemler[0].miktar, 1)
+    assert.equal(SEMIHLER_ORACLE.kalemler[0].satir_toplam, 500)
+    assert.equal(report.row?.durum, 'temiz_parse')
   })
 })
