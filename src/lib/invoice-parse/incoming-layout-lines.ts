@@ -124,26 +124,15 @@ function vatRateFromColumn(cells: Cell[], vatRateX: number | null): number | nul
  * `Mal Hizmet Tutarı`, `Malzeme / Hizmet Tutarı`, `Brüt Tutar`, `Tutarı`.
  * `İskonto Tutarı` ve `KDV Tutarı` BİLİNÇLİ olarak dışarıda: ikisi de "Tutar"
  * içerir ama satır neti değildir.
- */
-const LINE_TOTAL_HEADER = /(?:MAL|MALZEME|HIZMET|BRUT)[^|]*TUTAR|^TUTAR/
-
-/**
- * Satır tutarı sütununun x'i — adaylar arasından **EN SAĞDAKİ** seçilir.
  *
+ * Birden çok aday varsa **EN SAĞDAKİ** seçilir (`resolveHeaderColumns`).
  * Perakende şablonunda başlık iki aşamalıdır:
  *   `… | 413:Brüt Tutar | 456:İskonto Tutar | 511:Brüt Tutar (İsk. Sonrası)`
  * Soldaki `Brüt Tutar` iskonto ÖNCESİ, sağdaki iskonto SONRASI tutardır. İlk
  * eşleşmeyi almak, iskontolu satırlarda (₺256,95 − ₺117,00 = ₺139,95) satır
  * netini iskonto öncesi değere sabitliyor ve fatura toplamını şişiriyordu.
  */
-function widestLineTotalX(items: Cell[], current: number | null): number | null {
-  let best = current
-  for (const cell of items) {
-    if (!LINE_TOTAL_HEADER.test(fold(cell.str))) continue
-    if (best === null || cell.x > best) best = cell.x
-  }
-  return best
-}
+const LINE_TOTAL_HEADER = /(?:MAL|MALZEME|HIZMET|BRUT)[^|]*TUTAR|^TUTAR/
 
 /** İlan edilmiş bir para sütununa en yakın tutar hücresini döndürür. */
 function amountFromColumn(cells: Cell[], columnX: number | null): number | null {
@@ -187,25 +176,36 @@ function parseNumberedRow(
         if (/^\s*[\d.,]+\s*(?:AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)\s*$/iu.test(cell.str)) return true
         return UNIT.test(cells[index + 1]?.str.trim() ?? '')
       })
-  if (quantityCell < 2) return null
+  if (quantityCell < 1) return null
   // Satır ya `Sıra No` ya da ürün kodu ile başlamalı; ikisi de yoksa bu bir
   // tablo satırı değildir (başlık altı serbest metin, dipnot vb.).
   const startsWithIdentity =
     SEQUENCE.test(cells[0]?.str.trim() ?? '') || PRODUCT_CODE.test(cells[0]?.str.trim() ?? '')
   if (!startsWithIdentity) return null
+  // Açıklama hücresi satırda YOKSA (ürün adı ayrı y-satırlarında) yalnız
+  // `Sıra No` + `Miktar` ile de satır kabul edilir; açıklama sonradan
+  // `attachDescriptionFragments` ile eklenir. Eskiden `quantityCell < 2`
+  // koşulu bu satırları tamamen eliyordu: ÇELİKELLER faturasında tek kalem
+  // hiç bulunamıyor, fatura "kalemsiz" kalıyordu.
   const { start: descriptionStart, productCode } = splitRowIdentity(cells, quantityCell)
   const rawDescription = cells.slice(descriptionStart, quantityCell).map(cell => cell.str).join(' ').trim()
   if (/Kartlı\s+Ödeme\s+Hizmetine\s+Konu\s+Toplam/iu.test(rawDescription)) return null
-  // Metin katmanında açıklama hücresi boş kalabilir (ürün adı görsel katmanda).
-  // Böyle bir satırı ATMAK, tüm koordinat sonucunu metin tabanlı yedek
-  // extractor'a kaptırıyordu; o da KDV'yi %20 varsayıp satır toplamını
-  // uyduruyordu. Satır gerçek olduğu için ürün kodu ile temsil edilir ve
-  // uyarı bırakılır: kullanıcı açıklamayı Düzenle ile tamamlar.
+  const after = cells.slice(quantityCell + 1)
+  // Metin katmanında açıklama hücresi boş kalabilir (ürün adı görsel katmanda
+  // veya AYRI y-satırlarında). Böyle bir satırı ATMAK, tüm koordinat sonucunu
+  // metin tabanlı yedek extractor'a kaptırıyordu; o da KDV'yi %20 varsayıp
+  // satır toplamını uyduruyordu.
+  //
+  // Açıklamasız satır ancak **ilan edilmiş satır tutarı sütununda gerçek bir
+  // tutar varsa** kabul edilir. Bu şart, özet sözde-satırlarını ("Kartlı Ödeme
+  // Hizmetine Konu Toplam Tutar") kalem sanmayı önler: onlarda tutar sütunu
+  // ilan edilmemiştir. Açıklama sonradan `attachDescriptionFragments` ile
+  // gelir; gelmezse ürün koduna düşülür ve uyarı bırakılır.
+  const hasDeclaredTotal = amountFromColumn(after, lineTotalX) !== null
   const description = rawDescription || productCode || ''
-  if (!description) return null
+  if (!description && !hasDeclaredTotal) return null
   const quantity = number(cells[quantityCell].str)
   if (quantity === null || quantity <= 0) return null
-  const after = cells.slice(quantityCell + 1)
   const embeddedUnit = cells[quantityCell].str.match(/(?:AD|ADET|KWH|KG|KGM|LT|LİTRE|M|MT|M2|M3|PAKET|KUTU|HİZMET|SAAT)/iu)?.[0]
   const unitCell = after.find(cell => UNIT.test(cell.str.trim()))
   // Salt para birimi etiketi (`TL`, `T L`, `TRY`, `₺`) tutar DEĞİLDİR.
@@ -259,32 +259,241 @@ function parseNumberedRow(
   return result
 }
 
+/** Ürün kodu sütununun başlığı (`Satıcı Mal Hizmet Kodu`, `Ürün Kodu`). */
+const CODE_HEADER = /KODU?$/
+
+/** Aynı sütun sayılacak x farkı. */
+const COLUMN_TOLERANCE = 14
+/** Başlık bloğu en fazla kaç satır olabilir. */
+const MAX_HEADER_LINES = 4
+
+export interface HeaderColumns {
+  quantityX: number | null
+  vatRateX: number | null
+  vatAmountX: number | null
+  lineTotalX: number | null
+  codeX: number | null
+}
+
+/** Satırdaki hücrelerin HİÇBİRİ sayı değil mi? (Başlık devamı testi.) */
+function allNonNumeric(cells: Cell[]): boolean {
+  return cells.length > 0 && cells.every(cell => number(cell.str) === null)
+}
+
+/**
+ * Başlık bloğundaki hücreleri SÜTUNLARA göre gruplar ve her sütunun tam
+ * başlık metnini birleştirir.
+ *
+ * ── NEDEN GEREKLİ ───────────────────────────────────────────────────────────
+ * Sütun başlıkları birden çok y-satırına bölünür:
+ *
+ *     y=529  28:Sıra | 288:İskonto | 326:İskonto | 371:KDV    | 409:KDV    | 524:Mal Hizmet
+ *     y=525  61:Mal Hizmet | 142:Açıklama | 206:Miktar | 241:Birim Fiyat | 450:Diğer Vergiler
+ *     y=520  28:No   | 293:Oranı   | 329:Tutarı  | 368:Oranı  | 405:Tutarı | 534:Tutarı
+ *
+ * Tek hücrede `KDV Oranı` yazmaz; `KDV`(371) ile `Oranı`(368) AYRI satırlardadır.
+ * Tek hücreye bakan eski arama `KDV Oranı` sütununu bulamıyor, oran satırın
+ * içinden tahminle seçiliyordu: VLN faturasında İSKONTO oranı (`%0`) KDV oranı
+ * sanılıyor, üç kalem de %0 KDV ile yazılıyordu — oysa faturada `%20,00`.
+ */
+export function resolveHeaderColumns(headerLines: TextLine[]): HeaderColumns {
+  type Group = { minX: number; maxX: number; parts: string[] }
+  const groups: Group[] = []
+
+  for (const line of headerLines) {
+    for (const cell of line.items) {
+      const text = cell.str.trim()
+      if (!text) continue
+      const group = groups.find(candidate =>
+        cell.x >= candidate.minX - COLUMN_TOLERANCE && cell.x <= candidate.maxX + COLUMN_TOLERANCE)
+      if (group) {
+        group.minX = Math.min(group.minX, cell.x)
+        group.maxX = Math.max(group.maxX, cell.x)
+        group.parts.push(text)
+      } else {
+        groups.push({ minX: cell.x, maxX: cell.x, parts: [text] })
+      }
+    }
+  }
+
+  const resolved: HeaderColumns = { quantityX: null, vatRateX: null, vatAmountX: null, lineTotalX: null, codeX: null }
+  for (const group of groups) {
+    const text = fold(group.parts.join(' '))
+    const x = group.maxX
+    if (resolved.quantityX === null && /\bMIKTAR\b/.test(text)) resolved.quantityX = x
+    if (resolved.vatRateX === null && /KDV\s*ORANI/.test(text)) resolved.vatRateX = x
+    if (resolved.vatAmountX === null && /KDV\s*TUTAR/.test(text)) resolved.vatAmountX = x
+    if (resolved.codeX === null && CODE_HEADER.test(text)) resolved.codeX = x
+    if (LINE_TOTAL_HEADER.test(text) && (resolved.lineTotalX === null || x > resolved.lineTotalX)) {
+      resolved.lineTotalX = x
+    }
+  }
+  // `Miktar` bulunamadıysa `Adet` sütunu miktar yerine geçer.
+  if (resolved.quantityX === null) {
+    for (const group of groups) {
+      if (/\bADET\b/.test(fold(group.parts.join(' ')))) { resolved.quantityX = group.maxX; break }
+    }
+  }
+  return resolved
+}
+
+type Slot =
+  | { kind: 'row'; item: KalemItem }
+  | { kind: 'fragment'; cells: Cell[] }
+  | { kind: 'skip' }
+
+/**
+ * Satırın kendi hücresi olmayan, yalnız açıklama/kod sütununda metin taşıyan
+ * satır mı? (Ürün adı birden çok y-satırına bölünmüş olabilir.)
+ */
+function isDescriptionFragment(cells: Cell[], quantityX: number | null): boolean {
+  if (cells.length === 0) return false
+  if (quantityX === null) return false
+  // Miktar sütunu ve sağındaki hiçbir sütunda hücre olmamalı.
+  if (cells.some(cell => cell.x >= quantityX - 30)) return false
+  // Para hücresi taşıyan satır açıklama parçacığı değildir.
+  if (cells.some(cell => /(?:TL|TRY|₺)/iu.test(cell.str))) return false
+  return cells.some(cell => /[A-Za-zÇĞİÖŞÜçğıöşü]/.test(cell.str))
+}
+
+/**
+ * Açıklama parçacıklarını satırlara bağlar.
+ *
+ * ── NEDEN ───────────────────────────────────────────────────────────────────
+ * Bazı şablonlarda ürün adı, sayısal satırın ÜSTÜNDE ve ALTINDA ayrı
+ * y-satırlarına bölünür:
+ *
+ *     y=510  50:TAŞ YÜNÜ ASMA TAVAN | 138:153
+ *     y=506  28:1 | 178:1 | 185:Adet | 206:2.900,00000000 TL | … | 533:2.900,00 TL
+ *     y=501  50:PANEL MALZEMELERİ   | 135:AA001
+ *
+ * Parçacıklar en yakın satıra bağlanır. İki satır ARASINDA kalan bir parçacık
+ * bloğu gerçekten belirsizdir (hangi satıra ait olduğu metin katmanından
+ * çıkarılamaz); böyle bir durumda ilgili satırlara uyarı bırakılır ve fatura
+ * manuel kontrole düşer — sessizce yanlış ürün adı yazılmaz.
+ */
+function attachDescriptionFragments(slots: Slot[], codeX: number | null): void {
+  const rowIndexes = slots.map((slot, index) => (slot.kind === 'row' ? index : -1)).filter(index => index >= 0)
+  if (rowIndexes.length === 0) return
+
+  for (let index = 0; index < slots.length; index++) {
+    const slot = slots[index]
+    if (slot.kind !== 'fragment') continue
+
+    // En yakın satırı bul.
+    let nearest = rowIndexes[0]
+    for (const rowIndex of rowIndexes) {
+      if (Math.abs(rowIndex - index) < Math.abs(nearest - index)) nearest = rowIndex
+    }
+    const target = slots[nearest]
+    if (target.kind !== 'row') continue
+
+    const before = rowIndexes.filter(rowIndex => rowIndex < index).at(-1)
+    const after = rowIndexes.find(rowIndex => rowIndex > index)
+    const ambiguous = before !== undefined && after !== undefined
+
+    const descriptionCells = slot.cells.filter(cell => codeX === null || cell.x < codeX - 40)
+    const codeCells = codeX === null ? [] : slot.cells.filter(cell => Math.abs(cell.x - codeX) <= 40)
+
+    const descriptionText = descriptionCells.map(cell => cell.str).join(' ').trim()
+    const codeText = codeCells.map(cell => cell.str).join(' ').trim()
+
+    if (descriptionText) {
+      const current = target.item.urun_adi.trim()
+      // Satırın kendi açıklaması ürün KODUNDAN ibaretse parçacık onun yerini alır.
+      const currentIsCode = current === (target.item.urun_kodu ?? '').trim()
+      target.item.urun_adi = currentIsCode || !current
+        ? descriptionText
+        : index < nearest
+          ? `${descriptionText} ${current}`.trim()
+          : `${current} ${descriptionText}`.trim()
+    }
+    if (codeText) {
+      target.item.urun_kodu = target.item.urun_kodu
+        ? `${target.item.urun_kodu} ${codeText}`.trim()
+        : codeText
+    }
+    if (ambiguous && descriptionText) {
+      target.item.parse_warnings = [
+        ...(target.item.parse_warnings ?? []),
+        'açıklama satırları iki kalem arasında paylaşıldı',
+      ]
+    }
+  }
+
+  // Normalize + açıklamasız kalan satırlar için dürüst yedek.
+  for (const index of rowIndexes) {
+    const slot = slots[index]
+    if (slot.kind !== 'row') continue
+    slot.item.urun_adi = slot.item.urun_adi.replace(/\s+/g, ' ').trim()
+    if (!slot.item.urun_adi) {
+      // Satır gerçek (tutar sütununda tutar var) ama açıklaması okunamadı.
+      // Sessizce DÜŞÜRÜLMEZ — aksi hâlde kayıt tarafındaki
+      // `kalemler.filter(k => k.urun_adi?.trim())` satırı yok sayardı.
+      slot.item.urun_adi = slot.item.urun_kodu?.trim() || 'Açıklama okunamadı'
+      slot.item.parse_warnings = [
+        ...(slot.item.parse_warnings ?? []),
+        'ürün açıklaması metin katmanından okunamadı',
+      ]
+    }
+  }
+}
+
 /** Satıcıya değil kolon başlığı ve hücre tiplerine bağlı koordinat adapter'ı. */
 export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
   const items: KalemItem[] = []; let inTable = false; let unnumbered = false; let pendingDescription = ''; let quantityX: number | null = null
   let vatRateX: number | null = null
   let vatAmountX: number | null = null
   let lineTotalX: number | null = null
+  let codeX: number | null = null
+  const slots: Slot[] = []
+  // Başlık bloğu, tespit edilen başlık satırının ÖNCESİNDEKİ ve sonrasındaki
+  // sayısız satırları da kapsar: `KDV` kelimesi çoğu şablonda başlık satırının
+  // bir ÜSTÜNDE durur ve tek hücreye bakan arama onu hiç göremez.
+  const lookback: TextLine[] = []
+  let headerBlock: TextLine[] | null = null
+  const applyColumns = (resolved: HeaderColumns) => {
+    quantityX = resolved.quantityX ?? quantityX
+    vatRateX = resolved.vatRateX ?? vatRateX
+    vatAmountX = resolved.vatAmountX ?? vatAmountX
+    lineTotalX = resolved.lineTotalX ?? lineTotalX
+    codeX = resolved.codeX ?? codeX
+  }
   for (const line of lines) {
     const folded = fold(line.text)
     if (!inTable && (HEADER.test(line.text) || /URUN ACIKLAMASI|HIZMET \/ URUN ADI|MAL HIZMET|ACIKLAMA/.test(folded)) && /MIKTAR|ADET|BIRIM FIYAT|FIYAT/.test(folded)) {
       inTable = true; unnumbered = /URUN ACIKLAMASI/.test(folded) && !/(?:SIRA|\bNO\b)/.test(folded)
-      quantityX = line.items.find(cell => /MIKTAR|ADET/.test(fold(cell.str)))?.x ?? null
-      vatRateX = line.items.find(cell => /KDV\s*ORANI/.test(fold(cell.str)))?.x ?? null
-      vatAmountX = line.items.find(cell => /KDV\s*TUTAR/.test(fold(cell.str)))?.x ?? null
-      lineTotalX = widestLineTotalX(line.items, null)
+      headerBlock = [...lookback, line]
+      applyColumns(resolveHeaderColumns(headerBlock))
+      lookback.length = 0
       continue
     }
-    // Sütun başlıkları çok satırlı olabilir (`KDV` / `Oranı`, `İsk. Sonrası` /
-    // `Brüt Tutar` ayrı satırlarda). İlk veri satırı gelene kadar tamamlanır.
-    if (inTable && items.length === 0) {
-      vatRateX ??= line.items.find(cell => /KDV\s*ORANI/.test(fold(cell.str)))?.x ?? null
-      vatAmountX ??= line.items.find(cell => /KDV\s*TUTAR/.test(fold(cell.str)))?.x ?? null
-      lineTotalX = widestLineTotalX(line.items, lineTotalX)
+    if (!inTable) {
+      // Yalnız sayısız satırlar başlık adayıdır; `ETTN: 1e654776…` gibi satırlar
+      // rakam taşıdığı için bloğa girmez.
+      const cells = line.items.filter(cell => cell.str.trim()).sort((a, b) => a.x - b.x)
+      if (allNonNumeric(cells)) {
+        lookback.push(line)
+        if (lookback.length > 2) lookback.shift()
+      } else {
+        lookback.length = 0
+      }
+      continue
     }
-    if (!inTable) continue
     if (SUMMARY.test(line.text)) break
     const cells = line.items.filter(cell => cell.str.trim()).sort((a, b) => a.x - b.x)
+    // Başlık devamı: ilk veri satırından önce gelen ve hiç sayı taşımayan satır.
+    if (
+      !unnumbered
+      && headerBlock !== null
+      && headerBlock.length < MAX_HEADER_LINES
+      && slots.every(slot => slot.kind !== 'row')
+      && allNonNumeric(cells)
+    ) {
+      headerBlock.push(line)
+      applyColumns(resolveHeaderColumns(headerBlock))
+      continue
+    }
     if (unnumbered) {
       const qtyIndex = cells.findIndex(cell => cell.x >= 150 && cell.x < 215 && number(cell.str) !== null)
       if (qtyIndex >= 1 || (qtyIndex === 0 && pendingDescription)) {
@@ -295,7 +504,14 @@ export function parseIncomingLayoutLines(lines: TextLine[]): KalemItem[] {
       continue
     }
     const parsed = parseNumberedRow(cells, quantityX, vatRateX, vatAmountX, lineTotalX)
-    if (parsed) items.push(parsed)
+    if (parsed) slots.push({ kind: 'row', item: parsed })
+    else if (isDescriptionFragment(cells, quantityX)) slots.push({ kind: 'fragment', cells })
+    else slots.push({ kind: 'skip' })
+  }
+  if (unnumbered) return items
+  attachDescriptionFragments(slots, codeX)
+  for (const slot of slots) {
+    if (slot.kind === 'row') items.push(slot.item)
   }
   return items
 }

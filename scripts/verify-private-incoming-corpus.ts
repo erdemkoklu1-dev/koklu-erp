@@ -51,6 +51,52 @@ export const EXPECTED_INVOICES = 15
 export const EXPECTED_ITEMS = 89
 export const EXPECTED_GRAND_TOTAL = 126556.85
 
+export interface ArchiveExpectation {
+  file: string
+  direction: 'gelen' | 'giden'
+  invoices: number
+  items: number
+  grandTotal: number
+}
+
+/**
+ * Doğrulanmış private arşivler ve ölçülmüş büyüklükleri.
+ *
+ * Sayılar "beklenti" değil **kilit**tir: parser bir regresyon yaşarsa kalem
+ * sayısı veya toplam kayar ve kapı kırılır. Arşiv gerçekten değiştiyse bu
+ * tablo bilinçli olarak güncellenir.
+ */
+export const VERIFIED_ARCHIVES: ArchiveExpectation[] = [
+  {
+    file: 'tests/private-fixtures/gelen-faturalar-2026-07-ilk15gun.zip',
+    direction: 'gelen',
+    invoices: 15,
+    items: 89,
+    grandTotal: 126556.85,
+  },
+  {
+    file: 'tests/private-fixtures/gelen-faturalar-2026-12.zip',
+    direction: 'gelen',
+    invoices: 15,
+    items: 96,
+    grandTotal: 69154.71,
+  },
+  {
+    file: 'tests/private-fixtures/GidenArşivTemmuz.zip',
+    direction: 'giden',
+    invoices: 20,
+    items: 26,
+    grandTotal: 49782.59,
+  },
+  {
+    file: 'tests/private-fixtures/giden-faturalar-2026-12.zip',
+    direction: 'giden',
+    invoices: 28,
+    items: 55,
+    grandTotal: 432527.29,
+  },
+]
+
 /**
  * `GOREV_onceki_TSE.md` içindeki kesin oracle. Sabit tutar/numara "yaması"
  * DEĞİLDİR: parser bu değerleri kendi başına üretmek zorundadır, buradaki
@@ -201,6 +247,84 @@ export async function auditIncomingCorpus(archivePath: string): Promise<CorpusRe
   return { invoices: entries.length, items, grandTotal: round2(grandTotal), mismatches, oracleChecked, rows }
 }
 
+export interface ArchiveReport {
+  file: string
+  present: boolean
+  invoices: number
+  items: number
+  grandTotal: number
+  mismatches: Mismatch[]
+  blocked: string[]
+}
+
+/**
+ * Herhangi bir private arşivi, yönüne uygun alan bazlı oracle'dan geçirir.
+ *
+ * Arşiv yoksa `present: false` döner — private fixture'lar commit edilmediği
+ * için bu normaldir, hata değildir.
+ */
+export async function auditArchive(expectation: ArchiveExpectation): Promise<ArchiveReport> {
+  const full = path.resolve(expectation.file)
+  if (!fs.existsSync(full)) {
+    return { file: expectation.file, present: false, invoices: 0, items: 0, grandTotal: 0, mismatches: [], blocked: [] }
+  }
+
+  const entries = new AdmZip(full)
+    .getEntries()
+    .filter(entry => !entry.isDirectory && /\.pdf$/i.test(entry.entryName))
+    .sort((a, b) => a.entryName.localeCompare(b.entryName))
+
+  const mismatches: Mismatch[] = []
+  const blocked: string[] = []
+  let items = 0
+  let grandTotal = 0
+
+  for (const entry of entries) {
+    const parsed = await parsePdfBuffer(
+      entry.getData(),
+      entry.entryName,
+      expectation.direction === 'gelen' ? 'gelen' : 'satis',
+    )
+    items += parsed.kalemler.length
+    grandTotal += Number(parsed.odenecek_tutar) || 0
+
+    const identity = identityFromFilename(entry.entryName)
+    const invoiceNo = identity.invoiceNo ?? entry.entryName.match(/KOK\d{13}/)?.[0] ?? null
+    mismatches.push(...auditParsedInvoice(parsed, {
+      direction: expectation.direction,
+      expectedInvoiceNo: invoiceNo,
+      // Dosya adındaki VKN yalnız gelen faturada karşı tarafa aittir.
+      expectedCounterpartyTaxNo: expectation.direction === 'gelen' ? identity.taxNo : null,
+      label: invoiceNo ?? path.basename(entry.entryName),
+    }))
+
+    const oracle = TSE_ORACLE[String(parsed.fatura_no ?? '').trim()]
+    if (oracle) mismatches.push(...auditAgainstOracle(parsed, oracle))
+    if (parsed.parse_durumu === 'parse_hatasi') blocked.push(invoiceNo ?? path.basename(entry.entryName))
+  }
+
+  return {
+    file: expectation.file,
+    present: true,
+    invoices: entries.length,
+    items,
+    grandTotal: round2(grandTotal),
+    mismatches,
+    blocked,
+  }
+}
+
+/** Ölçülmüş büyüklükten sapmalar. */
+export function archiveSizeProblems(report: ArchiveReport, expectation: ArchiveExpectation): string[] {
+  const problems: string[] = []
+  if (report.invoices !== expectation.invoices) problems.push(`fatura ${report.invoices}/${expectation.invoices}`)
+  if (report.items !== expectation.items) problems.push(`kalem ${report.items}/${expectation.items}`)
+  if (expectation.grandTotal > 0 && Math.abs(report.grandTotal - expectation.grandTotal) > 0.05) {
+    problems.push(`toplam ${report.grandTotal}/${expectation.grandTotal}`)
+  }
+  return problems
+}
+
 export interface SinglePdfReport {
   file: string
   parsed: boolean
@@ -282,7 +406,34 @@ if (invokedDirectly) {
     }
   }
 
-  const sizeProblems = corpusSizeProblems(report)
+  // Diğer doğrulanmış arşivler (Aralık gelen/giden, Temmuz giden).
+  const extraProblems: string[] = []
+  for (const expectation of VERIFIED_ARCHIVES) {
+    if (path.resolve(expectation.file) === path.resolve(ARCHIVE)) continue
+    const archiveReport = await auditArchive(expectation)
+    if (!archiveReport.present) {
+      console.log(`ATLANDI (fixture yok): ${expectation.file}`)
+      continue
+    }
+    console.log(
+      `ARSIV ${path.basename(expectation.file)} yon=${expectation.direction} ` +
+      `fatura=${archiveReport.invoices}/${expectation.invoices} ` +
+      `kalem=${archiveReport.items}/${expectation.items} ` +
+      `toplam=${archiveReport.grandTotal.toFixed(2)} ` +
+      `alan_hatasi=${archiveReport.mismatches.length}`,
+    )
+    for (const problem of archiveReport.mismatches) {
+      extraProblems.push(`${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`)
+    }
+    for (const problem of archiveSizeProblems(archiveReport, expectation)) {
+      extraProblems.push(`${path.basename(expectation.file)}.${problem}`)
+    }
+    for (const invoice of archiveReport.blocked) {
+      extraProblems.push(`${invoice} parse_hatasi ile bloklu`)
+    }
+  }
+
+  const sizeProblems = [...corpusSizeProblems(report), ...extraProblems]
   console.log(
     `INCOMING_CORPUS fatura=${report.invoices}/${EXPECTED_INVOICES} ` +
     `kalem=${report.items}/${EXPECTED_ITEMS} ` +

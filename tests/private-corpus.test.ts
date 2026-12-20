@@ -19,12 +19,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 
+import { VERIFIED_ARCHIVES } from '../scripts/verify-private-incoming-corpus.ts'
+
 const INCOMING_ARCHIVE = path.resolve('tests/private-fixtures/gelen-faturalar-2026-07-ilk15gun.zip')
-const OUTGOING_ARCHIVE = path.resolve('tests/private-fixtures/GidenArşivTemmuz.zip')
 const SEMIHLER_PDF = path.resolve('tests/private-fixtures/semihler.pdf')
 
 const hasIncoming = fs.existsSync(INCOMING_ARCHIVE)
-const hasOutgoing = fs.existsSync(OUTGOING_ARCHIVE)
 const hasSemihler = fs.existsSync(SEMIHLER_PDF)
 
 describe('gelen fatura private corpus (Temmuz ilk 15 gün)', { skip: hasIncoming ? false : 'private fixture yok' }, () => {
@@ -62,31 +62,31 @@ describe('gelen fatura private corpus (Temmuz ilk 15 gün)', { skip: hasIncoming
   })
 })
 
-describe('giden fatura private corpus (Temmuz arşivi)', { skip: hasOutgoing ? false : 'private fixture yok' }, () => {
-  it('20 fatura alan bazlı denetimden geçer', async () => {
-    const { auditParsedInvoice } = await import('../src/lib/invoice-parse/corpus-audit.ts')
-    const { parsePdfBuffer } = await import('../src/lib/parsePdfBuffer.ts')
-    const AdmZip = (await import('adm-zip')).default
-
-    const entries = new AdmZip(OUTGOING_ARCHIVE)
-      .getEntries()
-      .filter(entry => !entry.isDirectory && /\.pdf$/i.test(entry.entryName))
-    assert.equal(entries.length, 20)
-
-    const problems: string[] = []
-    for (const entry of entries) {
-      const invoiceNo = entry.entryName.match(/KOK\d{13}/)?.[0] ?? null
-      const parsed = await parsePdfBuffer(entry.getData(), entry.entryName, 'satis')
-      for (const problem of auditParsedInvoice(parsed, {
-        direction: 'giden',
-        expectedInvoiceNo: invoiceNo,
-        label: invoiceNo ?? 'bilinmeyen',
-      })) {
-        problems.push(`${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`)
-      }
-    }
-    assert.deepEqual(problems, [])
-  })
+/**
+ * Doğrulanmış tüm private arşivler — gelen ve giden, Temmuz ve Aralık.
+ *
+ * Her arşiv için kalem sayısı ve genel toplam KİLİTLİDİR: parser bir regresyon
+ * yaşarsa sayı kayar ve kapı kırılır.
+ */
+describe('tüm private arşivler alan bazlı denetimden geçer', () => {
+  for (const expectation of VERIFIED_ARCHIVES) {
+    const present = fs.existsSync(path.resolve(expectation.file))
+    const name = path.basename(expectation.file)
+    it(`${name} (${expectation.direction}) — ${expectation.invoices} fatura / ${expectation.items} kalem, SIFIR alan hatası`, {
+      skip: present ? false : 'private fixture yok',
+    }, async () => {
+      const { auditArchive, archiveSizeProblems } = await import('../scripts/verify-private-incoming-corpus.ts')
+      const report = await auditArchive(expectation)
+      assert.equal(report.present, true)
+      assert.deepEqual(
+        report.mismatches.map(problem => `${problem.invoice}.${problem.field} beklenen=${problem.expected} gerçek=${problem.actual}`),
+        [],
+      )
+      assert.deepEqual(archiveSizeProblems(report, expectation), [])
+      // Hiçbir fatura `parse_hatasi` ile bloklu kalmamalı.
+      assert.deepEqual(report.blocked, [])
+    })
+  }
 })
 
 describe('SEMİHLER faturası (GOREV.md Faz 1 bildirimi)', { skip: hasSemihler ? false : 'private fixture yok' }, () => {

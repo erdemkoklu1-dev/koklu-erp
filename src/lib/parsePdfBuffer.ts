@@ -1,7 +1,7 @@
 import { parseIncomingInvoiceV2 } from './gelen-fatura-parser-v2/genericIncomingInvoiceParser'
 import { classifyIncomingParseQuality, mapIncomingQualityToLegacy } from './gelen-fatura-parser-v2/parserQuality'
 import { applyTaxBasis, detectTaxBasis, deriveSubtotal, reconcileVatTotal } from './invoice-parse/line-tax-basis'
-import { findLabelledDateFromLayout } from './invoice-parse/layout-dates'
+import { findLabelledDateFromLayout, findLabelledFromLayout } from './invoice-parse/layout-dates'
 
 /**
  * Başlık alanlarına ait kalite kodları. Yeniden sınıflandırmada bunlar
@@ -715,10 +715,23 @@ function parseLayoutLineItemsSatis(lines: TextLine[]): KalemItem[] {
     }
   }
 
-  const valueNear = (anchor: typeof anchors[number], minX: number, maxX: number): string | null => {
+  /**
+   * Satıra ait, verilen x aralığındaki en yakın hücre.
+   *
+   * `numericOnly`: rakam taşımayan hücreler (salt `TL` etiketi gibi) elenir.
+   * Aksi hâlde para birimi etiketi, aranan tutardan daha yakın olduğu için
+   * kazanıyor ve alan boş okunuyordu.
+   */
+  const valueNear = (
+    anchor: typeof anchors[number],
+    minX: number,
+    maxX: number,
+    numericOnly = false,
+  ): string | null => {
     const candidates = table.flatMap(line => line.items
       .filter(item => item.x >= minX && item.x < maxX)
       .map(item => ({ y: line.y, text: item.str.trim() })))
+      .filter(value => !numericOnly || /\d/.test(value.text))
       .filter(value => nearestAnchor(value.y).index === anchor.index)
       .sort((a, b) => Math.abs(a.y - anchor.line.y) - Math.abs(b.y - anchor.line.y))
     return candidates[0]?.text ?? null
@@ -729,11 +742,20 @@ function parseLayoutLineItemsSatis(lines: TextLine[]): KalemItem[] {
     const quantityMatch = quantityCell.match(/([\d.,]+)\s*([\p{L}\d²³]+)/u)
     const quantity = parseAmount(quantityMatch?.[1]) ?? 0
     const unit = quantityMatch?.[2] ?? 'Adet'
-    const unitPrice = parseAmount(valueNear(anchor, 240, 286)) ?? 0
-    const discountRate = parseAmount(valueNear(anchor, 286, 350)) ?? 0
-    const taxRate = parseAmount(valueNear(anchor, 350, 396)) ?? 0
-    const taxAmount = parseAmount(valueNear(anchor, 396, 500)) ?? Math.round(quantity * unitPrice * taxRate) / 100
-    const lineTotal = parseAmount(valueNear(anchor, 500, Number.POSITIVE_INFINITY)) ?? Math.round(quantity * unitPrice * 100) / 100
+    const unitPrice = parseAmount(valueNear(anchor, 240, 286, true)) ?? 0
+    const discountRate = parseAmount(valueNear(anchor, 286, 350, true)) ?? 0
+    const taxRate = parseAmount(valueNear(anchor, 350, 396, true)) ?? 0
+    // ── KDV Tutarı sütunu — TEVKİFAT sütunu DIŞARIDA ──────────────────────
+    // Şablonda `… | KDV Oranı | KDV Tutarı | Diğer Vergiler | Mal Hizmet Tutarı`
+    // sırası var ve tevkifatlı faturada `Diğer Vergiler` hücresi
+    // `(%70,00)=1.568,00 TL` biçiminde yazıyor. Eski [396, 500) penceresi bu
+    // hücreyi de kapsıyor, satırın y'sine daha YAKIN olduğu için onu seçiyor ve
+    // `parseAmount` oradan **70** çıkarıyordu: 28 adet × ₺400 × %20 = ₺2.240
+    // yerine satıra ₺70 KDV yazılıyordu. Pencere KDV Tutarı sütununda kalır.
+    const taxAmount = parseAmount(valueNear(anchor, 396, 448, true))
+      ?? Math.round(quantity * unitPrice * taxRate) / 100
+    const lineTotal = parseAmount(valueNear(anchor, 500, Number.POSITIVE_INFINITY, true))
+      ?? Math.round(quantity * unitPrice * 100) / 100
     const description = (descriptions.get(anchor.index) ?? [])
       .sort((a, b) => b.y - a.y)
       .map(part => part.text)
@@ -1840,6 +1862,16 @@ export async function parsePdfBuffer(
         result.musteri_adi = 'KÖKLÜ YANGIN SÖNDÜRME CİHAZLARI SANAYİ VE TİCARET LİMİTED ŞİRKETİ'
       }
       result.fatura_no = gelenV2.header.invoiceNo ?? result.fatura_no
+      // Fatura numarasını YERLEŞİMDEN doğrula. Bazı şablonlarda etiketler ÜSTTE,
+      // değerler ALTTA durur (`Mersis No | Fatura Numarası` / `0462… | HE020…`);
+      // metin tabanlı arama komşu sütundaki Mersis numarasını fatura numarasına
+      // yapıştırıyordu. Sütun kanıtı metin yakınlığını yener.
+      const layoutInvoiceNo = findLabelledFromLayout(
+        lines,
+        [/Fatura\s*(?:No|Numaras[ıi])/iu],
+        candidate => candidate.match(/\b([A-Z0-9]{3}\d{13})\b/)?.[1] ?? null,
+      )?.value ?? null
+      if (layoutInvoiceNo) result.fatura_no = layoutInvoiceNo
       result.fatura_tarihi = gelenV2.header.invoiceDate ?? result.fatura_tarihi
       result.vade_tarihi = gelenV2.header.dueDate ?? result.vade_tarihi
       result.mal_hizmet_toplami = gelenV2.header.subtotal ?? result.mal_hizmet_toplami
